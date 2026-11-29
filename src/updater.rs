@@ -3,8 +3,10 @@ use std::process::{Command, Stdio};
 
 use serde::Deserialize;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, HWND};
-use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows::Win32::Foundation::{CloseHandle, HWND, STILL_ACTIVE};
+use windows::Win32::System::Threading::{
+    GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
@@ -113,11 +115,30 @@ fn process_alive(pid: u32) -> bool {
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
         if let Ok(handle) = handle {
+            let mut exit_code = 0;
+            let alive = GetExitCodeProcess(handle, &mut exit_code).is_ok()
+                && is_running_exit_code(exit_code);
             let _ = CloseHandle(handle);
-            true
+            alive
         } else {
             false
         }
+    }
+}
+
+fn is_running_exit_code(exit_code: u32) -> bool {
+    exit_code == STILL_ACTIVE.0 as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_running_exit_code;
+
+    #[test]
+    fn only_still_active_exit_code_means_running() {
+        assert!(is_running_exit_code(0x103));
+        assert!(!is_running_exit_code(0));
+        assert!(!is_running_exit_code(1));
     }
 }
 
