@@ -14,7 +14,7 @@ use crate::native_interop::wide_str;
 const RELEASES_URL: &str =
     "https://api.github.com/repos/sstpnk/agent-limit-monitor/releases/latest";
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Release {
     pub tag_name: String,
     pub html_url: String,
@@ -23,7 +23,7 @@ pub struct Release {
     pub assets: Vec<Asset>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Asset {
     pub name: String,
     pub browser_download_url: String,

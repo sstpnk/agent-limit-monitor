@@ -22,7 +22,7 @@ use crate::i18n::{self, Lang};
 use crate::models::{ProviderId, Reading, State};
 use crate::native_interop::{
     self, Color, TIMER_COUNTDOWN, TIMER_POLL, TIMER_RESET_POLL, WM_APP_TRAY,
-    WM_APP_USAGE_UPDATED,
+    WM_APP_UPDATE_CHECKED, WM_APP_UPDATE_INSTALLED, WM_APP_USAGE_UPDATED,
 };
 use crate::providers;
 use crate::theme;
@@ -107,6 +107,10 @@ struct AppState {
     tooltip_visible: bool,
     hover_armed: bool,
     hover_tracking: bool,
+    update_checking: bool,
+    update_installing: bool,
+    update_check_result: Option<Result<Option<updater::Release>, String>>,
+    update_install_result: Option<(updater::Release, Result<(), String>)>,
 }
 
 unsafe impl Send for AppState {}
@@ -285,6 +289,10 @@ pub fn run() {
                 tooltip_visible: false,
                 hover_armed: false,
                 hover_tracking: false,
+                update_checking: false,
+                update_installing: false,
+                update_check_result: None,
+                update_install_result: None,
             });
         }
 
@@ -818,11 +826,11 @@ fn render_widget() {
         let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (width * height) as usize);
         for pixel in pixels.iter_mut() {
             let rgb = *pixel & 0x00FF_FFFF;
-            // Both the embedded window and the topmost fallback sit on the
-            // taskbar.  The background must therefore be fully transparent,
-            // not merely a near-transparent copy of a guessed taskbar color.
+            // Alpha zero makes Windows pass mouse input through a layered
+            // window.  Keep a single, visually imperceptible alpha unit so
+            // the transparent taskbar surface remains draggable everywhere.
             *pixel = if config.display.dock == "taskbar" && rgb == bg_ref {
-                0
+                0x0100_0000
             } else {
                 rgb | 0xFF00_0000
             };
@@ -1532,6 +1540,10 @@ unsafe extern "system" fn wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        // The widget is a per-pixel layered window.  Make its entire bounds
+        // an input target, including the intentionally transparent background.
+        WM_NCHITTEST => LRESULT(HTCLIENT as isize),
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_PAINT => {
             let mut paint = PAINTSTRUCT::default();
             let _ = BeginPaint(hwnd, &mut paint);
@@ -1627,6 +1639,14 @@ unsafe extern "system" fn wnd_proc(
             sync_tray(hwnd);
             LRESULT(0)
         }
+        WM_APP_UPDATE_CHECKED => {
+            handle_update_check_result(hwnd);
+            LRESULT(0)
+        }
+        WM_APP_UPDATE_INSTALLED => {
+            handle_update_install_result(hwnd);
+            LRESULT(0)
+        }
         WM_MOUSEMOVE => {
             let dragging = {
                 let state = lock_state();
@@ -1695,20 +1715,13 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            let was_dragging = {
-                let mut state = lock_state();
-                match state.as_mut() {
-                    Some(state) if state.dragging => {
-                        state.dragging = false;
-                        true
-                    }
-                    _ => false,
-                }
-            };
-            if was_dragging {
+            if finish_drag() {
                 let _ = ReleaseCapture();
-                save_config();
             }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            finish_drag();
             LRESULT(0)
         }
         WM_RBUTTONUP => {
@@ -1819,6 +1832,23 @@ fn drag_widget_to(
             )
         };
     }
+}
+
+fn finish_drag() -> bool {
+    let was_dragging = {
+        let mut state = lock_state();
+        match state.as_mut() {
+            Some(state) if state.dragging => {
+                state.dragging = false;
+                true
+            }
+            _ => false,
+        }
+    };
+    if was_dragging {
+        save_config();
+    }
+    was_dragging
 }
 
 fn toggle_widget(hwnd: HWND) {
@@ -2123,8 +2153,50 @@ fn reset_position(hwnd: HWND) {
 }
 
 fn check_updates(hwnd: HWND) {
+    let started = {
+        let mut state = lock_state();
+        let Some(state) = state.as_mut() else {
+            return;
+        };
+        if state.update_checking || state.update_installing {
+            false
+        } else {
+            state.update_checking = true;
+            true
+        }
+    };
+    if !started {
+        return;
+    }
+
+    let send = SendHwnd::from_hwnd(hwnd);
+    std::thread::spawn(move || {
+        let result = updater::check();
+        if let Some(state) = lock_state().as_mut() {
+            state.update_checking = false;
+            state.update_check_result = Some(result);
+        }
+        unsafe {
+            let _ = PostMessageW(
+                send.to_hwnd(),
+                WM_APP_UPDATE_CHECKED,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    });
+}
+
+fn handle_update_check_result(hwnd: HWND) {
+    let result = lock_state()
+        .as_mut()
+        .and_then(|state| state.update_check_result.take());
+    let Some(result) = result else {
+        return;
+    };
+
     let ui = i18n::s();
-    match updater::check() {
+    match result {
         Ok(Some(release)) => {
             let version = release
                 .name
@@ -2139,21 +2211,7 @@ fn check_updates(hwnd: HWND) {
             );
             let result = show_message(hwnd, ui.update_title, &text, MB_YESNO | MB_ICONINFORMATION);
             if result == IDYES {
-                match updater::install(&release) {
-                    Ok(()) => {
-                        show_message(
-                            hwnd,
-                            ui.update_title,
-                            ui.update_downloaded,
-                            MB_OK | MB_ICONINFORMATION,
-                        );
-                        let _ = unsafe { DestroyWindow(hwnd) };
-                    }
-                    Err(error) => {
-                        show_message(hwnd, ui.update_title, &error, MB_OK | MB_ICONWARNING);
-                        updater::open_release(&release);
-                    }
-                }
+                install_update(hwnd, release);
             }
         }
         Ok(None) => {
@@ -2171,6 +2229,64 @@ fn check_updates(hwnd: HWND) {
                 &format!("{}: {error}", ui.update_failed),
                 MB_OK | MB_ICONWARNING,
             );
+        }
+    }
+}
+
+fn install_update(hwnd: HWND, release: updater::Release) {
+    if let Some(state) = lock_state().as_mut() {
+        if state.update_installing {
+            return;
+        }
+        state.update_installing = true;
+    } else {
+        return;
+    }
+
+    let send = SendHwnd::from_hwnd(hwnd);
+    std::thread::spawn(move || {
+        let result = updater::install(&release);
+        if let Some(state) = lock_state().as_mut() {
+            state.update_installing = false;
+            state.update_install_result = Some((release, result));
+        }
+        unsafe {
+            let _ = PostMessageW(
+                send.to_hwnd(),
+                WM_APP_UPDATE_INSTALLED,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    });
+}
+
+fn handle_update_install_result(hwnd: HWND) {
+    let result = lock_state()
+        .as_mut()
+        .and_then(|state| state.update_install_result.take());
+    let Some((release, result)) = result else {
+        return;
+    };
+
+    match result {
+        Ok(()) => {
+            show_message(
+                hwnd,
+                i18n::s().update_title,
+                i18n::s().update_downloaded,
+                MB_OK | MB_ICONINFORMATION,
+            );
+            let _ = unsafe { DestroyWindow(hwnd) };
+        }
+        Err(error) => {
+            show_message(
+                hwnd,
+                i18n::s().update_title,
+                &error,
+                MB_OK | MB_ICONWARNING,
+            );
+            updater::open_release(&release);
         }
     }
 }

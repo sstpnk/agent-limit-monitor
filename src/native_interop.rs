@@ -16,6 +16,8 @@ pub const TIMER_RESET_POLL: usize = 3;
 pub const WM_APP: u32 = 0x8000;
 pub const WM_APP_USAGE_UPDATED: u32 = WM_APP + 1;
 pub const WM_APP_TRAY: u32 = WM_APP + 3;
+pub const WM_APP_UPDATE_CHECKED: u32 = WM_APP + 4;
+pub const WM_APP_UPDATE_INSTALLED: u32 = WM_APP + 5;
 
 #[derive(Clone, Copy, Debug)]
 pub struct TaskbarWindow {
