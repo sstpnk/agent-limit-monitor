@@ -1767,30 +1767,23 @@ unsafe extern "system" fn wnd_proc(
 fn drag_widget(hwnd: HWND) {
     let mut point = POINT::default();
     let _ = unsafe { GetCursorPos(&mut point) };
-    let (width, taskbar_rect, embedded) = {
+    let (width, taskbar, embedded) = {
         let state = lock_state();
         let Some(state) = state.as_ref() else {
             return;
         };
-        let width = state.widget_width;
-        let taskbar_rect = state
-            .taskbar_hwnd
-            .and_then(|taskbar| {
-                native_interop::get_taskbar_rect(taskbar)
-                    .or_else(|| native_interop::get_window_rect_safe(taskbar))
-            });
-        (width, taskbar_rect, state.embedded)
+        (state.widget_width, state.taskbar_hwnd, state.embedded)
     };
-    let Some(taskbar_rect) = taskbar_rect else {
+    let Some(taskbar) = taskbar else {
         return;
     };
-    if let Some(taskbar) = lock_state()
-        .as_ref()
-        .and_then(|state| state.taskbar_hwnd)
-    {
-        let tray_left = taskbar_tray_left(taskbar, taskbar_rect);
-        return drag_widget_to(hwnd, point, width, taskbar_rect, embedded, tray_left);
-    }
+    let Some(taskbar_rect) = native_interop::get_taskbar_rect(taskbar)
+        .or_else(|| native_interop::get_window_rect_safe(taskbar))
+    else {
+        return;
+    };
+    let tray_left = taskbar_tray_left(taskbar, taskbar_rect);
+    drag_widget_to(hwnd, point, width, taskbar_rect, embedded, tray_left);
 }
 
 fn drag_widget_to(
