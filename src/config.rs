@@ -344,7 +344,7 @@ fn write_atomic(path: &Path, text: &[u8]) -> std::io::Result<()> {
         file.write_all(text)?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&temporary, path)
+        replace_file(&temporary, path)
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&temporary);
@@ -352,9 +352,77 @@ fn write_atomic(path: &Path, text: &[u8]) -> std::io::Result<()> {
     result
 }
 
+fn replace_file(temporary: &Path, path: &Path) -> std::io::Result<()> {
+    let mut delays = [20, 40, 80, 160, 320].into_iter();
+    loop {
+        match std::fs::rename(temporary, path) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                // Windows scanners/readers can briefly prevent replacing an existing file.
+                if !matches!(error.raw_os_error(), Some(5 | 32 | 33)) {
+                    return Err(error);
+                }
+                let Some(delay) = delays.next() else {
+                    return Err(error);
+                };
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_replacement_survives_a_temporary_windows_file_lock() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::time::Duration;
+
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("alm-config-lock-test-{}.json", std::process::id()));
+        std::fs::write(&path, b"old config").unwrap();
+        let reader = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3) // FILE_SHARE_READ | FILE_SHARE_WRITE, without FILE_SHARE_DELETE
+            .open(&path)
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            drop(reader);
+        });
+        let result = write_atomic(&path, b"new config");
+        release.join().unwrap();
+        let contents = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(result.is_ok(), "config replacement failed: {result:?}");
+        assert_eq!(contents, b"new config");
+    }
+
+    #[test]
+    fn failed_config_replacement_preserves_the_original_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("alm-config-blocked-test-{}.json", std::process::id()));
+        std::fs::write(&path, b"original config").unwrap();
+        let reader = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(&path)
+            .unwrap();
+        let result = write_atomic(&path, b"new config");
+        drop(reader);
+        let contents = std::fs::read(&path).unwrap();
+        let temporary = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        assert!(result.is_err());
+        assert_eq!(contents, b"original config");
+        assert!(!temporary.exists());
+    }
 
     #[test]
     fn openrouter_connection_survives_config_replacement_and_restart() {

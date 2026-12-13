@@ -9,7 +9,7 @@ use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::Shell::ExtractIconExW;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -1724,9 +1724,7 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            if finish_drag() {
-                let _ = ReleaseCapture();
-            }
+            finish_drag();
             LRESULT(0)
         }
         WM_CAPTURECHANGED | WM_CANCELMODE => {
@@ -1837,21 +1835,28 @@ fn drag_widget_to(
     }
 }
 
-fn finish_drag() -> bool {
-    let was_dragging = {
+fn finish_drag() {
+    let (hwnd, changed) = {
         let mut state = lock_state();
         match state.as_mut() {
             Some(state) if state.dragging => {
                 state.dragging = false;
-                true
+                (
+                    state.hwnd.to_hwnd(),
+                    state.tray_offset != state.drag_start_offset,
+                )
             }
-            _ => false,
+            _ => return,
         }
     };
-    if was_dragging {
+    unsafe {
+        if GetCapture() == hwnd {
+            let _ = ReleaseCapture();
+        }
+    }
+    if changed {
         save_config();
     }
-    was_dragging
 }
 
 fn toggle_widget(hwnd: HWND) {
@@ -2453,6 +2458,14 @@ mod tests {
                 state.polling = false;
                 state.poll_again = false;
             }
+            SendMessageW(hwnd, WM_LBUTTONDOWN, WPARAM(1), LPARAM(0));
+            assert_eq!(GetCapture(), hwnd);
+            SendMessageW(hwnd, WM_LBUTTONUP, WPARAM(0), LPARAM(0));
+            assert!(
+                !config_path.exists(),
+                "a stationary click must not write config"
+            );
+            assert_ne!(GetCapture(), hwnd);
             for embedded in [false, true] {
                 lock_state().as_mut().unwrap().embedded = embedded;
                 SendMessageW(hwnd, WM_LBUTTONDOWN, WPARAM(1), LPARAM(0));
@@ -2465,8 +2478,26 @@ mod tests {
                 SendMessageW(hwnd, WM_MOUSEMOVE, WPARAM(1), LPARAM(0));
                 let offset = lock_state().as_ref().unwrap().tray_offset;
                 assert!(offset >= 80);
+                let release = if config_path.is_file() {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    let reader = std::fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(3)
+                        .open(&config_path)
+                        .unwrap();
+                    Some(std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(120));
+                        drop(reader);
+                    }))
+                } else {
+                    None
+                };
                 SendMessageW(hwnd, WM_LBUTTONUP, WPARAM(0), LPARAM(0));
+                if let Some(release) = release {
+                    release.join().unwrap();
+                }
                 assert!(!lock_state().as_ref().unwrap().dragging);
+                assert_ne!(GetCapture(), hwnd);
                 let saved: Config =
                     serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
                 assert_eq!(saved.position.offset, offset);
