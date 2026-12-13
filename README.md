@@ -2,7 +2,7 @@
 
 <img src="assets/app-icon.svg" width="72" alt="Agent Limit Monitor">
 
-Компактный виджет для Windows: лимиты ChatGPT, кредиты Z.AI AutoClaw, баланс DeepSeek, квоты Claude Code, Antigravity и GitHub Copilot в одном окне. Без панели настроек, без полосок и тем.
+Компактный виджет для Windows: лимиты ChatGPT, кредиты Z.AI AutoClaw, баланс DeepSeek и OpenRouter, квоты Claude Code, Antigravity и GitHub Copilot в одном окне. Без панели настроек, без полосок и тем.
 
 ![Виджет](docs/screenshot-widget.png)
 
@@ -21,6 +21,7 @@
 | ChatGPT (Codex) | осталось % и срок сброса | `~/.codex/auth.json` → `chatgpt.com/backend-api/wham/usage` |
 | Z.AI AutoClaw | кредиты и срок истечения | `%APPDATA%\AutoClaw-oversea-official` + wallet/ledger API |
 | DeepSeek | деньги | DeepSeek Harness platform (`x-dsh-auth-token`) или `api.deepseek.com/user/balance` |
+| OpenRouter | деньги | локальная сессия встроенного браузера → Credits или ключ → `/api/v1/credits` |
 | Claude Code | 5ч/7д квоты | `~/.claude/.credentials.json` → `api.anthropic.com/api/oauth/usage` |
 | Antigravity | квоты Gemini | Windows Credential Manager `gemini:antigravity` + Cloud Code API |
 | GitHub Copilot | premium/chat квоты | `gh auth token`/`GH_TOKEN` → `api.github.com/copilot_internal/user` |
@@ -29,15 +30,15 @@ ChatGPT free/Plus/Pro определяется автоматически по �
 
 ## Размер
 
-- exe: **967 КБ**
-- private bytes: ~3,5 МБ, working set: ~21 МБ (замер на Windows 11, 100% DPI)
-- высота виджета 42 px, ширина считается по фактическим значениям; при >3 включённых моделях — две колонки
+- exe: **около 1 МБ**
+- потребление памяти зависит от включённых провайдеров; браузерный режим OpenRouter дополнительно запускает процессы WebView2
+- обычная высота виджета 42 px, при большом числе провайдеров она увеличивается; ширина считается по фактическим значениям, при >3 включённых моделях — две колонки
 - шрифт Segoe UI Variable Text 11 px; для 中文 — Microsoft YaHei UI, для हिन्दी — Nirmala UI
-- один фоновый поток опроса, без egui/WebView/тем
+- нативный Win32-интерфейс и один фоновый поток опроса; WebView2 используется только в браузерном режиме OpenRouter
 
 ## Скачать
 
-Готовый exe: [Releases v0.1.4](https://github.com/sstpnk/agent-limit-monitor/releases/tag/v0.1.4).
+Готовый exe: [Releases v0.1.5](https://github.com/sstpnk/agent-limit-monitor/releases/tag/v0.1.5).
 
 ## Запуск
 
@@ -53,7 +54,7 @@ ChatGPT free/Plus/Pro определяется автоматически по �
 ```
 
 - Левый клик по tray-иконке — показать/скрыть виджет.
-- Правый клик — **Обновить значения**, **Настройки** (Частота обновления, Провайдеры, Автозапуск с системой, Язык приложения), **Сбросить позицию**, **Обновить приложение (v 0.1.4)**, **Выход**.
+- Правый клик — **Обновить значения**, **Настройки** (Частота обновления, Провайдеры, Автозапуск с системой, Язык приложения), **Сбросить позицию**, **Обновить приложение (v 0.1.5)**, **Выход**.
 - Виджет встраивается в taskbar слева от области уведомлений; перетаскивается левой кнопкой мыши, позиция сохраняется.
 - Если Windows не разрешает `SetParent` в taskbar (например, ограниченный токен), включается taskbar-overlay: то же место, тот же вид, тоже перетаскивается.
 - **Обновить приложение** проверяет GitHub Releases (при блокировке API — через Node.js), скачивает exe, заменяет текущий и перезапускает приложение.
@@ -82,6 +83,8 @@ ChatGPT free/Plus/Pro определяется автоматически по �
 - `providers.zai.refresh_token` — `false` по умолчанию; `true` разрешает приложению обновлять OAuth-токен AutoClaw и хранить его в DPAPI-файле `%APPDATA%\AgentLimitMonitor\zai-token.bin`;
 - `providers.deepseek.api_key_env` — имя переменной окружения (по умолчанию `DEEPSEEK_API_KEY`); ключ в конфиг не записывается;
 - `providers.deepseek.use_platform_token` — читать баланс через DeepSeek Harness (`~/.dsh/.credentials.yaml`), по умолчанию `true`;
+- `providers.openrouter.enabled` — включить OpenRouter; по умолчанию откроется обычное окно входа;
+- `providers.openrouter.use_api_key` — использовать сохранённый в Windows Credential Manager ключ вместо браузера; наведите курсор на **Настройки → Провайдеры → OpenRouter**, затем выберите **Подключить ключ**;
 - `providers.claude.enabled` / `auth_path` — Claude Code; путь пустой = `~/.claude/.credentials.json`;
 - `providers.antigravity.enabled` — Antigravity (Windows Credential Manager `gemini:antigravity`);
 - `providers.copilot.enabled` — GitHub Copilot (`COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN` или `gh auth token`);
@@ -95,6 +98,16 @@ ChatGPT free/Plus/Pro определяется автоматически по �
 Основной источник — DeepSeek Harness: приложение читает токен `deepseek-account-platform/default` из `~/.dsh/.credentials.yaml` и запрашивает `platform.deepseek.com/api/v0/users/get_user_summary` с заголовком `x-dsh-auth-token`. Это те же данные, что показывает `platform.deepseek.com/usage`; ключ в `config.json` не хранится. Если Harness не установлен, используется `DEEPSEEK_API_KEY` и официальный `api.deepseek.com/user/balance`.
 
 Показываются только ненулевые компоненты; `Итого` выводится лишь когда компонентов два. Если кошелёк один, показывается одна строка — `Баланс` со сроком, без дублирующего `Итого`.
+
+### OpenRouter
+
+Включите OpenRouter кликом по строке **Настройки → Провайдеры → OpenRouter**. Чтобы выбрать способ подключения, задержите курсор на этой строке: откроется подменю входа через браузер и подключения ключа. При первом включении без сохранённого ключа приложение открывает отдельное окно, в котором войдите в OpenRouter как обычно. После успешного входа окно скрывается, а виджет обновляет страницу Credits в фоне и показывает баланс в USD. Профиль входа хранится локально рядом с `config.json` в каталоге `openrouter-webview` (по умолчанию `%APPDATA%\AgentLimitMonitor\openrouter-webview`); кэш `openrouter.json` содержит только баланс и время обновления.
+
+Если сессия истекла, окно появится снова. Для работы нужен установленный Microsoft Edge WebView2 Runtime, который обычно уже есть в Windows 10/11. Страница обновляется раз в минуту; данные старше 15 минут отмечаются как устаревшие. Если закрыли окно до входа, выключите и снова включите провайдер, чтобы открыть его заново.
+
+Если OpenRouter блокирует встроенный браузер через Cloudflare, виджет показывает причину. В подменю OpenRouter можно выбрать **Подключить ключ**. Для баланса счёта OpenRouter требует [Management key](https://openrouter.ai/docs/api/api-reference/credits/get-remaining-credits); обычный ключ API не имеет доступа к этому показателю. Ключ вводится в приложении и хранится в Windows Credential Manager под именем `AgentLimitMonitor/OpenRouter`, в JSON-конфиг и диагностический лог он не попадает. Ссылка в окне ввода открывает управление ключами в браузере. В этом же подменю можно удалить ключ или вернуться к входу через браузер.
+
+**Обновить значения** запрашивает новые данные, сохраняя выбор провайдеров и способ подключения. Ошибка сети или авторизации не отключает OpenRouter и не удаляет ключ. Изменения `config.json`, внесённые вручную, применяются при следующем запуске приложения.
 
 ### Claude Code
 

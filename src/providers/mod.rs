@@ -3,6 +3,7 @@ pub mod chatgpt;
 pub mod claude;
 pub mod copilot;
 pub mod deepseek;
+pub mod openrouter;
 pub mod zai;
 
 use crate::config::Config;
@@ -18,6 +19,7 @@ pub fn poll_all(config: &Config) -> Vec<Reading> {
             ProviderId::ChatGpt => chatgpt::poll(config),
             ProviderId::Zai => zai::poll(config),
             ProviderId::DeepSeek => deepseek::poll(config),
+            ProviderId::OpenRouter => openrouter::poll(config),
             ProviderId::Claude => claude::poll(config),
             ProviderId::Antigravity => antigravity::poll(config),
             ProviderId::Copilot => copilot::poll(config),
@@ -39,6 +41,7 @@ pub fn is_enabled(config: &Config, provider: ProviderId) -> bool {
         ProviderId::ChatGpt => config.providers.chatgpt.enabled,
         ProviderId::Zai => config.providers.zai.enabled,
         ProviderId::DeepSeek => config.providers.deepseek.enabled,
+        ProviderId::OpenRouter => config.providers.openrouter.enabled,
         ProviderId::Claude => config.providers.claude.enabled,
         ProviderId::Antigravity => config.providers.antigravity.enabled,
         ProviderId::Copilot => config.providers.copilot.enabled,

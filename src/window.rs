@@ -65,6 +65,10 @@ const IDM_MODEL_DEEPSEEK: u16 = 62;
 const IDM_MODEL_CLAUDE: u16 = 63;
 const IDM_MODEL_ANTIGRAVITY: u16 = 64;
 const IDM_MODEL_COPILOT: u16 = 65;
+const IDM_MODEL_OPENROUTER: u16 = 66;
+const IDM_OPENROUTER_WEB: u16 = 70;
+const IDM_OPENROUTER_KEY: u16 = 71;
+const IDM_OPENROUTER_REMOVE_KEY: u16 = 72;
 
 static CURRENT_DPI: AtomicU32 = AtomicU32::new(96);
 static STATE: Mutex<Option<AppState>> = Mutex::new(None);
@@ -117,6 +121,13 @@ unsafe impl Send for AppState {}
 
 fn lock_state() -> MutexGuard<'static, Option<AppState>> {
     STATE.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+pub fn openrouter_updated() {
+    let hwnd = lock_state().as_ref().map(|state| state.hwnd.to_hwnd());
+    if let Some(hwnd) = hwnd {
+        spawn_poll(hwnd);
+    }
 }
 
 fn sc(px: i32) -> i32 {
@@ -201,7 +212,10 @@ pub fn run() {
 
         let (config, mut config_path) = config::load();
         i18n::set(i18n::for_config(&config.language));
-        config_path = config::save(&config, &config_path);
+        match config::save(&config, &config_path) {
+            Ok(saved) => config_path = saved,
+            Err(error) => diagnose::log_error("unable to save config", error),
+        }
         let is_dark = theme::is_dark_mode();
 
         let title = native_interop::wide_str("Agent Limit Monitor");
@@ -294,6 +308,10 @@ pub fn run() {
                 update_check_result: None,
                 update_install_result: None,
             });
+        }
+
+        if config.providers.openrouter.enabled && !config.providers.openrouter.use_api_key {
+            crate::openrouter_webview::start();
         }
 
         if config.display.dock == "taskbar" {
@@ -442,6 +460,12 @@ fn layout_widget(hdc: HDC, readings: &[Reading], config: &Config) -> WidgetLayou
     let count = readings.len().max(1);
     let cols = if count > 3 { 2 } else { 1 };
     let rows = count.div_ceil(cols);
+    let row_height = if config.display.compact {
+        sc(12)
+    } else {
+        sc(13)
+    };
+    let height = sc(widget_height(config)).max(row_height * rows as i32 + sc(4));
     let col_gap = sc(14);
     let width = cols as i32 * column_width + (cols.saturating_sub(1)) as i32 * col_gap;
     WidgetLayout {
@@ -449,7 +473,7 @@ fn layout_widget(hdc: HDC, readings: &[Reading], config: &Config) -> WidgetLayou
         label_w,
         value_w,
         reset_w,
-        height: sc(widget_height(config)),
+        height,
         rows,
         column_width,
         col_gap,
@@ -636,17 +660,20 @@ fn position_floating(hwnd: HWND, width: i32, height: i32, offset: i32) {
 }
 
 fn save_config() {
-    let (config, path) = {
+    let (config, path, hwnd) = {
         let state = lock_state();
         let Some(state) = state.as_ref() else {
             return;
         };
-        (state.config.clone(), state.config_path.clone())
+        (state.config.clone(), state.config_path.clone(), state.hwnd.to_hwnd())
     };
-    let saved = config::save(&config, &path);
-    if saved != path {
-        if let Some(state) = lock_state().as_mut() {
-            state.config_path = saved;
+    match config::save(&config, &path) {
+        Ok(saved) => {
+            if let Some(state) = lock_state().as_mut() { state.config_path = saved; }
+        }
+        Err(error) => {
+            diagnose::log_error("unable to save config", &error);
+            show_message(hwnd, i18n::s().settings, &error, MB_OK | MB_ICONERROR);
         }
     }
 }
@@ -1015,25 +1042,7 @@ fn paint_widget(
 }
 
 fn create_font(height: i32, weight: i32) -> HFONT {
-    let name = native_interop::wide_str(i18n::font_name());
-    unsafe {
-        CreateFontW(
-            sc(height),
-            0,
-            0,
-            0,
-            weight,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET.0 as u32,
-            OUT_TT_PRECIS.0 as u32,
-            CLIP_DEFAULT_PRECIS.0 as u32,
-            CLEARTYPE_QUALITY.0 as u32,
-            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
-            PCWSTR::from_raw(name.as_ptr()),
-        )
-    }
+    theme::ui_font(CURRENT_DPI.load(Ordering::Relaxed), height, weight)
 }
 
 fn draw_text(hdc: HDC, text: &str, rect: &mut RECT, flags: DRAW_TEXT_FORMAT, color: Color) {
@@ -1743,6 +1752,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_DESTROY => {
             diagnose::log("WM_DESTROY received");
+            crate::openrouter_webview::stop();
             tray::remove(hwnd);
             let _ = KillTimer(hwnd, TIMER_POLL);
             let _ = KillTimer(hwnd, TIMER_COUNTDOWN);
@@ -1866,27 +1876,6 @@ fn toggle_widget(hwnd: HWND) {
     }
 }
 
-fn reload_config() {
-    let (new_config, path) = config::load();
-    i18n::set(i18n::for_config(&new_config.language));
-    let mut state = lock_state();
-    let Some(state) = state.as_mut() else {
-        return;
-    };
-    state.config = new_config.clone();
-    state.config_path = path;
-    state.poll_interval_ms = (new_config.poll_interval_secs * 1000) as u32;
-    state.tray_offset = new_config.position.offset;
-    unsafe {
-        let _ = SetTimer(
-            state.hwnd.to_hwnd(),
-            TIMER_POLL,
-            state.poll_interval_ms,
-            None,
-        );
-    }
-}
-
 fn show_context_menu(hwnd: HWND) {
     let (interval, config) = {
         let state = lock_state();
@@ -1918,6 +1907,11 @@ fn show_context_menu(hwnd: HWND) {
         append_submenu(settings_menu, freq_menu, ui.interval);
 
         let models_menu = CreatePopupMenu().unwrap();
+        let openrouter_menu = CreatePopupMenu().unwrap();
+        append_menu(openrouter_menu, MENU_ITEM_FLAGS(0), IDM_OPENROUTER_WEB, ui.openrouter_web);
+        append_menu(openrouter_menu, MENU_ITEM_FLAGS(0), IDM_OPENROUTER_KEY, ui.openrouter_key);
+        append_menu(openrouter_menu, MENU_ITEM_FLAGS(0), IDM_OPENROUTER_REMOVE_KEY, ui.openrouter_remove_key);
+        let mut openrouter_index = 0;
         for (id, provider, label) in [
             (IDM_MODEL_CHATGPT, ProviderId::ChatGpt, "ChatGPT"),
             (IDM_MODEL_ZAI, ProviderId::Zai, "Z.AI AutoClaw"),
@@ -1925,13 +1919,20 @@ fn show_context_menu(hwnd: HWND) {
             (IDM_MODEL_CLAUDE, ProviderId::Claude, "Claude Code"),
             (IDM_MODEL_ANTIGRAVITY, ProviderId::Antigravity, "Antigravity"),
             (IDM_MODEL_COPILOT, ProviderId::Copilot, "GitHub Copilot"),
+            (IDM_MODEL_OPENROUTER, ProviderId::OpenRouter, "OpenRouter"),
         ] {
             let flags = if providers::is_enabled(&config, provider) {
                 MF_CHECKED
             } else {
                 MENU_ITEM_FLAGS(0)
             };
-            append_menu(models_menu, flags, id, label);
+            if provider == ProviderId::OpenRouter {
+                openrouter_index = GetMenuItemCount(models_menu);
+                let label = native_interop::wide_str(label);
+                let _ = AppendMenuW(models_menu, flags | MF_POPUP, openrouter_menu.0 as usize, PCWSTR(label.as_ptr()));
+            } else {
+                append_menu(models_menu, flags, id, label);
+            }
         }
         append_submenu(settings_menu, models_menu, ui.models);
 
@@ -1988,17 +1989,11 @@ fn show_context_menu(hwnd: HWND) {
         let mut point = POINT::default();
         let _ = GetCursorPos(&mut point);
         let _ = SetForegroundWindow(hwnd);
-        let command = TrackPopupMenu(
-            menu,
-            TPM_RIGHTBUTTON | TPM_RETURNCMD,
-            point.x,
-            point.y,
-            0,
-            hwnd,
-            None,
+        let command = crate::provider_menu::track(
+            menu, models_menu, openrouter_index, IDM_MODEL_OPENROUTER, hwnd, point,
         );
         let _ = DestroyMenu(menu);
-        handle_menu_command(hwnd, command.0 as u16);
+        handle_menu_command(hwnd, command);
     }
 }
 
@@ -2021,7 +2016,6 @@ fn handle_menu_command(hwnd: HWND, id: u16) {
     diagnose::log(format!("menu command id={id}"));
     match id {
         IDM_REFRESH => {
-            reload_config();
             spawn_poll(hwnd);
         }
         IDM_EXIT => {
@@ -2038,6 +2032,15 @@ fn handle_menu_command(hwnd: HWND, id: u16) {
         IDM_MODEL_CLAUDE => toggle_provider(hwnd, ProviderId::Claude),
         IDM_MODEL_ANTIGRAVITY => toggle_provider(hwnd, ProviderId::Antigravity),
         IDM_MODEL_COPILOT => toggle_provider(hwnd, ProviderId::Copilot),
+        IDM_MODEL_OPENROUTER => toggle_provider(hwnd, ProviderId::OpenRouter),
+        IDM_OPENROUTER_WEB => set_openrouter_mode(hwnd, false),
+        IDM_OPENROUTER_KEY => connect_openrouter_key(hwnd),
+        IDM_OPENROUTER_REMOVE_KEY => {
+            match crate::credentials::delete_generic(providers::openrouter::KEY_TARGET) {
+                Ok(()) => set_openrouter_mode(hwnd, false),
+                Err(error) => { show_message(hwnd, "OpenRouter", &error, MB_OK | MB_ICONERROR); }
+            }
+        }
         IDM_UPDATE_CHECK => check_updates(hwnd),
         IDM_AUTOSTART => toggle_autostart(hwnd),
         IDM_LANG_SYSTEM => set_language(hwnd, "system"),
@@ -2115,6 +2118,7 @@ fn toggle_provider(hwnd: HWND, provider: ProviderId) {
     if currently && active <= 1 {
         return;
     }
+    let mut openrouter_enabled = None;
     if let Some(state) = lock_state().as_mut() {
         let enabled = !currently;
         match provider {
@@ -2124,10 +2128,48 @@ fn toggle_provider(hwnd: HWND, provider: ProviderId) {
             ProviderId::Claude => state.config.providers.claude.enabled = enabled,
             ProviderId::Antigravity => state.config.providers.antigravity.enabled = enabled,
             ProviderId::Copilot => state.config.providers.copilot.enabled = enabled,
+            ProviderId::OpenRouter => {
+                state.config.providers.openrouter.enabled = enabled;
+                openrouter_enabled = Some(enabled && !state.config.providers.openrouter.use_api_key);
+            }
         }
     }
     save_config();
+    if let Some(enabled) = openrouter_enabled {
+        if enabled {
+            crate::openrouter_webview::start();
+        } else {
+            crate::openrouter_webview::stop();
+        }
+    }
     spawn_poll(hwnd);
+}
+
+fn set_openrouter_mode(hwnd: HWND, use_api_key: bool) {
+    if let Some(state) = lock_state().as_mut() {
+        state.config.providers.openrouter.enabled = true;
+        state.config.providers.openrouter.use_api_key = use_api_key;
+    }
+    save_config();
+    if use_api_key {
+        crate::openrouter_webview::stop();
+    } else {
+        crate::openrouter_webview::start();
+    }
+    spawn_poll(hwnd);
+}
+
+fn connect_openrouter_key(hwnd: HWND) {
+    match crate::openrouter_key_dialog::show(hwnd) {
+        Ok(Some(key)) => {
+            match crate::credentials::write_generic(providers::openrouter::KEY_TARGET, &key) {
+                Ok(()) => set_openrouter_mode(hwnd, true),
+                Err(error) => { show_message(hwnd, "OpenRouter", &error, MB_OK | MB_ICONERROR); }
+            }
+        }
+        Ok(None) => {},
+        Err(error) => { show_message(hwnd, "OpenRouter", &error.to_string(), MB_OK | MB_ICONERROR); }
+    }
 }
 
 fn reset_position(hwnd: HWND) {
@@ -2314,5 +2356,133 @@ unsafe extern "system" fn tip_wnd_proc(
         }
         WM_ERASEBKGND => LRESULT(1),
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use windows::core::w;
+
+    #[test]
+    fn drag_messages_complete_without_relocking_state() {
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || unsafe {
+            let instance = GetModuleHandleW(PCWSTR::null()).unwrap();
+            let classes: [(PCWSTR, WNDPROC); 2] = [
+                (w!("Shell_SecondaryTrayWnd"), Some(tip_wnd_proc)),
+                (w!("AgentLimitMonitor.DragTest"), Some(wnd_proc)),
+            ];
+            for (name, procedure) in classes {
+                assert_ne!(
+                    RegisterClassW(&WNDCLASSW {
+                        lpfnWndProc: procedure,
+                        hInstance: instance.into(),
+                        lpszClassName: name,
+                        ..Default::default()
+                    }),
+                    0
+                );
+            }
+            let create = |class| {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    class,
+                    PCWSTR::null(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    1800,
+                    48,
+                    HWND::default(),
+                    HMENU::default(),
+                    instance,
+                    None,
+                )
+                .unwrap()
+            };
+            let taskbar = create(w!("Shell_SecondaryTrayWnd"));
+            let hwnd = create(w!("AgentLimitMonitor.DragTest"));
+            let config_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("target")
+                .join(format!("alm-drag-test-{}.json", std::process::id()));
+            *lock_state() = Some(AppState {
+                hwnd: SendHwnd::from_hwnd(hwnd),
+                tip_hwnd: SendHwnd::from_hwnd(HWND::default()),
+                taskbar_hwnd: Some(taskbar),
+                embedded: false,
+                is_dark: true,
+                config: Config::default(),
+                config_path: config_path.clone(),
+                readings: Vec::new(),
+                poll_interval_ms: 120_000,
+                polling: false,
+                poll_again: false,
+                taskbar_index: 0,
+                tray_offset: 0,
+                widget_width: 140,
+                widget_height: 42,
+                dragging: false,
+                drag_start_mouse_x: 0,
+                drag_start_offset: 0,
+                widget_visible: false,
+                tooltip_visible: false,
+                hover_armed: false,
+                hover_tracking: false,
+                update_checking: false,
+                update_installing: false,
+                update_check_result: None,
+                update_install_result: None,
+            });
+            {
+                let mut state = lock_state();
+                let state = state.as_mut().unwrap();
+                state.config.providers.openrouter.enabled = true;
+                state.config.providers.openrouter.use_api_key = true;
+                state.polling = true;
+            }
+            handle_menu_command(hwnd, IDM_REFRESH);
+            {
+                let mut state = lock_state();
+                let state = state.as_mut().unwrap();
+                assert!(state.config.providers.openrouter.enabled);
+                assert!(state.config.providers.openrouter.use_api_key);
+                assert!(state.poll_again);
+                state.polling = false;
+                state.poll_again = false;
+            }
+            for embedded in [false, true] {
+                lock_state().as_mut().unwrap().embedded = embedded;
+                SendMessageW(hwnd, WM_LBUTTONDOWN, WPARAM(1), LPARAM(0));
+                assert!(lock_state().as_ref().unwrap().dragging);
+                {
+                    let mut state = lock_state();
+                    let state = state.as_mut().unwrap();
+                    state.drag_start_mouse_x += 80;
+                }
+                SendMessageW(hwnd, WM_MOUSEMOVE, WPARAM(1), LPARAM(0));
+                let offset = lock_state().as_ref().unwrap().tray_offset;
+                assert!(offset >= 80);
+                SendMessageW(hwnd, WM_LBUTTONUP, WPARAM(0), LPARAM(0));
+                assert!(!lock_state().as_ref().unwrap().dragging);
+                let saved: Config =
+                    serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+                assert_eq!(saved.position.offset, offset);
+            }
+            SendMessageW(hwnd, WM_LBUTTONDOWN, WPARAM(1), LPARAM(0));
+            SendMessageW(hwnd, WM_CANCELMODE, WPARAM(0), LPARAM(0));
+            assert!(!lock_state().as_ref().unwrap().dragging);
+            let _ = ReleaseCapture();
+            *lock_state() = None;
+            let _ = DestroyWindow(hwnd);
+            let _ = DestroyWindow(taskbar);
+            let _ = std::fs::remove_file(config_path);
+            sender.send(()).unwrap();
+        });
+        receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("drag handler blocked the UI thread (possible state mutex deadlock)");
     }
 }

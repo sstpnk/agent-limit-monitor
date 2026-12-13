@@ -29,6 +29,45 @@ extern "system" {
         credential: *mut *mut CredentialW,
     ) -> i32;
     fn CredFree(buffer: *mut c_void);
+    fn CredWriteW(credential: *const CredentialW, flags: u32) -> i32;
+    fn CredDeleteW(target_name: *const u16, type_: u32, flags: u32) -> i32;
+}
+
+pub fn write_generic(target: &str, secret: &str) -> Result<(), String> {
+    let mut target = wide(target);
+    let mut secret = secret.as_bytes().to_vec();
+    let credential = CredentialW {
+        flags: 0,
+        type_: CRED_TYPE_GENERIC,
+        target_name: target.as_mut_ptr(),
+        comment: std::ptr::null_mut(),
+        last_written: 0,
+        credential_blob_size: secret.len() as u32,
+        credential_blob: secret.as_mut_ptr(),
+        persist: 2,
+        attribute_count: 0,
+        attributes: std::ptr::null_mut(),
+        target_alias: std::ptr::null_mut(),
+        user_name: std::ptr::null_mut(),
+    };
+    let ok = unsafe { CredWriteW(&credential, 0) };
+    secret.fill(0);
+    if ok == 0 {
+        Err(std::io::Error::last_os_error().to_string())
+    } else {
+        Ok(())
+    }
+}
+
+pub fn delete_generic(target: &str) -> Result<(), String> {
+    let target = wide(target);
+    if unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) } == 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(1168) {
+            return Err(error.to_string());
+        }
+    }
+    Ok(())
 }
 
 pub fn read_generic(target: &str) -> Option<String> {
@@ -73,4 +112,19 @@ fn decode_secret(bytes: &[u8]) -> Option<String> {
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_key_round_trips_through_windows_credential_manager() {
+        let target = format!("AgentLimitMonitor/Test/{}", std::process::id());
+        write_generic(&target, "test-only-not-an-api-key").unwrap();
+        let restored = read_generic(&target);
+        delete_generic(&target).unwrap();
+        assert_eq!(restored.as_deref(), Some("test-only-not-an-api-key"));
+        assert_eq!(read_generic(&target), None);
+    }
 }

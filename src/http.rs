@@ -7,7 +7,7 @@ use serde::Serialize;
 
 use crate::models::PollError;
 
-fn agent() -> Result<&'static ureq::Agent, PollError> {
+pub(crate) fn agent() -> Result<&'static ureq::Agent, PollError> {
     static AGENT: OnceLock<Option<ureq::Agent>> = OnceLock::new();
     let cell = AGENT.get_or_init(|| {
         let tls = native_tls::TlsConnector::new().ok()?;

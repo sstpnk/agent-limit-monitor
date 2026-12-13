@@ -37,7 +37,7 @@ VALUE "OriginalFilename", "agent-limit-monitor.exe"
 VALUE "ProductName", "Agent Limit Monitor"
 VALUE "ProductVersion", "{version}"
 VALUE "LegalCopyright", "Copyright (C) 2026 Sergey Stepanyuk"
-VALUE "Comments", "https://github.com/sstpnk/Claude-Code-Usage-Monitor"
+VALUE "Comments", "https://github.com/sstpnk/agent-limit-monitor"
 }}
 }}
 BLOCK "VarFileInfo" {{

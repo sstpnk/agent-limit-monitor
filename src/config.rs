@@ -32,6 +32,7 @@ pub struct ProvidersConfig {
     pub chatgpt: ChatGptConfig,
     pub zai: ZaiConfig,
     pub deepseek: DeepSeekConfig,
+    pub openrouter: OpenRouterConfig,
     pub claude: ClaudeConfig,
     pub antigravity: AntigravityConfig,
     pub copilot: CopilotConfig,
@@ -43,6 +44,7 @@ impl Default for ProvidersConfig {
             chatgpt: ChatGptConfig::default(),
             zai: ZaiConfig::default(),
             deepseek: DeepSeekConfig::default(),
+            openrouter: OpenRouterConfig::default(),
             claude: ClaudeConfig::default(),
             antigravity: AntigravityConfig::default(),
             copilot: CopilotConfig::default(),
@@ -104,6 +106,22 @@ impl Default for DeepSeekConfig {
             api_key_env: "DEEPSEEK_API_KEY".to_string(),
             currency: "USD".to_string(),
             use_platform_token: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OpenRouterConfig {
+    pub enabled: bool,
+    pub use_api_key: bool,
+}
+
+impl Default for OpenRouterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            use_api_key: false,
         }
     }
 }
@@ -252,7 +270,7 @@ pub fn config_path() -> PathBuf {
 pub fn load() -> (Config, PathBuf) {
     let path = config_path();
     let mut config = match std::fs::read_to_string(&path) {
-        Ok(text) => match serde_json::from_str::<Config>(&text) {
+        Ok(text) => match parse_config(&text) {
             Ok(config) => config,
             Err(error) => {
                 crate::diagnose::log_error(
@@ -268,36 +286,106 @@ pub fn load() -> (Config, PathBuf) {
     (config, path)
 }
 
-pub fn save(config: &Config, path: &Path) -> PathBuf {
-    let Ok(text) = serde_json::to_string_pretty(config) else {
-        crate::diagnose::log("unable to serialize config");
-        return path.to_path_buf();
-    };
+fn parse_config(text: &str) -> Result<Config, serde_json::Error> {
+    let value: serde_json::Value = serde_json::from_str(text)?;
+    let missing_openrouter = value
+        .get("providers")
+        .and_then(|providers| providers.get("openrouter"))
+        .is_none();
+    let mut config: Config = serde_json::from_value(value)?;
+    if missing_openrouter {
+        restore_openrouter(
+            &mut config,
+            crate::credentials::read_generic(crate::providers::openrouter::KEY_TARGET).is_some(),
+        );
+    }
+    Ok(config)
+}
 
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+fn restore_openrouter(config: &mut Config, saved_key: bool) {
+    if saved_key {
+        config.providers.openrouter.enabled = true;
+        config.providers.openrouter.use_api_key = true;
     }
-    if std::fs::write(path, &text).is_ok() {
-        return path.to_path_buf();
-    }
+}
+
+pub fn save(config: &Config, path: &Path) -> Result<PathBuf, String> {
+    let text = serde_json::to_string_pretty(config).map_err(|error| error.to_string())?;
+    let first_error = match write_atomic(path, text.as_bytes()) {
+        Ok(()) => return Ok(path.to_path_buf()),
+        Err(error) => error,
+    };
 
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let fallback = dir.join("config.json");
-            if std::fs::write(&fallback, &text).is_ok() {
+            if fallback != path && write_atomic(&fallback, text.as_bytes()).is_ok() {
                 crate::diagnose::log(format!(
                     "config path {} was not writable; using {}",
                     path.display(),
                     fallback.display()
                 ));
-                return fallback;
+                return Ok(fallback);
             }
         }
     }
 
-    crate::diagnose::log_error(
-        &format!("unable to save config {}", path.display()),
-        std::io::Error::last_os_error(),
-    );
-    path.to_path_buf()
+    Err(format!("{}: {first_error}", path.display()))
+}
+
+fn write_atomic(path: &Path, text: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let temporary = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    let result = (|| {
+        let mut file = std::fs::File::create(&temporary)?;
+        file.write_all(text)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temporary, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn openrouter_connection_survives_config_replacement_and_restart() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("alm-config-test-{}.json", std::process::id()));
+        save(&Config::default(), &path).unwrap();
+        let mut config = Config::default();
+        config.providers.openrouter.enabled = true;
+        config.providers.openrouter.use_api_key = true;
+        assert_eq!(save(&config, &path).unwrap(), path);
+        let restored: Config = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let _ = std::fs::remove_file(path);
+        assert!(restored.providers.openrouter.enabled);
+        assert!(restored.providers.openrouter.use_api_key);
+    }
+
+    #[test]
+    fn saved_key_recovers_a_missing_legacy_provider() {
+        let mut config = Config::default();
+        restore_openrouter(&mut config, true);
+        assert!(config.providers.openrouter.enabled);
+        assert!(config.providers.openrouter.use_api_key);
+        let explicitly_disabled =
+            r#"{"providers":{"openrouter":{"enabled":false,"use_api_key":true}}}"#;
+        assert!(
+            !parse_config(explicitly_disabled)
+                .unwrap()
+                .providers
+                .openrouter
+                .enabled
+        );
+    }
 }

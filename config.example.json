@@ -19,6 +19,10 @@
       "currency": "USD",
       "use_platform_token": true
     },
+    "openrouter": {
+      "enabled": false,
+      "use_api_key": false
+    },
     "claude": {
       "enabled": false,
       "auth_path": ""

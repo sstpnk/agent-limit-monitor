@@ -8,16 +8,18 @@ pub enum ProviderId {
     Claude = 3,
     Antigravity = 4,
     Copilot = 5,
+    OpenRouter = 6,
 }
 
 impl ProviderId {
-    pub const ALL: [ProviderId; 6] = [
+    pub const ALL: [ProviderId; 7] = [
         Self::ChatGpt,
         Self::Zai,
         Self::DeepSeek,
         Self::Claude,
         Self::Antigravity,
         Self::Copilot,
+        Self::OpenRouter,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -28,6 +30,7 @@ impl ProviderId {
             Self::Claude => "Claude",
             Self::Antigravity => "Antigravity",
             Self::Copilot => "Copilot",
+            Self::OpenRouter => "OpenRouter",
         }
     }
 
@@ -39,6 +42,7 @@ impl ProviderId {
             Self::Claude => "Claude",
             Self::Antigravity => "AG",
             Self::Copilot => "GH",
+            Self::OpenRouter => "OR",
         }
     }
 }
