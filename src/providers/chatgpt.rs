@@ -1,6 +1,5 @@
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::time::SystemTime;
 
 use serde::Deserialize;
 use std::os::windows::process::CommandExt;
@@ -110,6 +109,11 @@ pub fn poll(config: &Config) -> Reading {
         Err(_) => return error(ui.request_failed, State::Error),
     };
 
+    reading_from_response(response, &config.providers.chatgpt.window)
+}
+
+fn reading_from_response(response: WhamResponse, mode: &str) -> Reading {
+    let ui = crate::i18n::s();
     let plan = response
         .plan_type
         .as_deref()
@@ -135,7 +139,7 @@ pub fn poll(config: &Config) -> Reading {
             label: window_label(window.limit_window_seconds),
             remaining,
             reset_at,
-            limit_reached: limit_reached || remaining <= 0.0,
+            limit_reached: remaining <= 0.0,
         });
     }
 
@@ -143,7 +147,7 @@ pub fn poll(config: &Config) -> Reading {
         return error(ui.no_limits, State::Error);
     }
 
-    let selected = select_window(&windows, &config.providers.chatgpt.window)
+    let selected = select_window(&windows, mode)
         .cloned()
         .unwrap_or_else(|| windows[0].clone());
 
@@ -163,7 +167,7 @@ pub fn poll(config: &Config) -> Reading {
         });
     }
 
-    let state = if selected.limit_reached || selected.remaining <= 0.0 {
+    let state = if limit_reached || selected.limit_reached || selected.remaining <= 0.0 {
         State::Critical
     } else if selected.remaining <= 25.0 {
         State::Warning
@@ -183,28 +187,22 @@ pub fn poll(config: &Config) -> Reading {
 }
 
 fn select_window<'a>(windows: &'a [WindowInfo], mode: &str) -> Option<&'a WindowInfo> {
+    if let Some(window) = windows
+        .iter()
+        .filter(|window| window.remaining <= 0.0)
+        .max_by_key(|window| window.reset_at)
+    {
+        return Some(window);
+    }
     match mode {
         "primary" => windows.first(),
         "secondary" => windows.get(1).or_else(|| windows.first()),
         "nearest_reset" => windows.iter().min_by_key(|window| window.reset_at),
-        _ => {
-            let now = SystemTime::now();
-            let expired = windows.iter().find(|window| {
-                window.limit_reached
-                    || window
-                        .reset_at
-                        .map(|reset| reset <= now)
-                        .unwrap_or(false)
-            });
-            if let Some(window) = expired {
-                return Some(window);
-            }
-            windows.iter().min_by(|left, right| {
-                left.remaining
-                    .total_cmp(&right.remaining)
-                    .then_with(|| left.reset_at.cmp(&right.reset_at))
-            })
-        }
+        _ => windows.iter().min_by(|left, right| {
+            left.remaining
+                .total_cmp(&right.remaining)
+                .then_with(|| left.reset_at.cmp(&right.reset_at))
+        }),
     }
 }
 
@@ -309,4 +307,108 @@ fn node_path() -> PathBuf {
         }
     }
     PathBuf::from("node")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    fn response(primary_used: f64, secondary_used: f64, limit_reached: bool) -> WhamResponse {
+        serde_json::from_value(serde_json::json!({
+            "plan_type": "plus",
+            "rate_limit": {
+                "limit_reached": limit_reached,
+                "primary_window": {
+                    "used_percent": primary_used,
+                    "limit_window_seconds": 18000,
+                    "reset_at": 2000001000
+                },
+                "secondary_window": {
+                    "used_percent": secondary_used,
+                    "limit_window_seconds": 604800,
+                    "reset_at": 2000600000
+                }
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn exhausted_weekly_window_overrides_the_global_reached_flag() {
+        let reading = reading_from_response(response(25.0, 100.0, true), "most_constrained");
+        assert_eq!(reading.value, Value::Percent(0.0));
+        assert_eq!(
+            reading.reset_at,
+            Some(UNIX_EPOCH + Duration::from_secs(2000600000))
+        );
+        assert_eq!(reading.state, State::Critical);
+        assert!(!reading.windows[0].limit_reached);
+        assert!(reading.windows[1].limit_reached);
+        assert_eq!(reading.detail.len(), 2);
+    }
+
+    #[test]
+    fn exhausted_window_overrides_each_display_mode() {
+        for mode in ["most_constrained", "nearest_reset", "primary", "secondary"] {
+            let reading = reading_from_response(response(25.0, 100.0, false), mode);
+            assert_eq!(reading.value, Value::Percent(0.0), "mode={mode}");
+            assert_eq!(reading.reset_at, reading.windows[1].reset_at, "mode={mode}");
+            let reading = reading_from_response(response(100.0, 25.0, false), mode);
+            assert_eq!(reading.value, Value::Percent(0.0), "mode={mode}");
+            assert_eq!(reading.reset_at, reading.windows[0].reset_at, "mode={mode}");
+        }
+    }
+
+    #[test]
+    fn both_exhausted_windows_show_the_last_reset() {
+        let reading = reading_from_response(response(100.0, 100.0, true), "most_constrained");
+        assert_eq!(reading.value, Value::Percent(0.0));
+        assert_eq!(reading.reset_at, reading.windows[1].reset_at);
+    }
+
+    #[test]
+    fn elapsed_short_window_does_not_hide_an_exhausted_weekly_window() {
+        let mut response = response(25.0, 100.0, false);
+        response
+            .rate_limit
+            .as_mut()
+            .unwrap()
+            .primary_window
+            .as_mut()
+            .unwrap()
+            .reset_at = Some(1);
+        let reading = reading_from_response(response, "most_constrained");
+        assert_eq!(reading.value, Value::Percent(0.0));
+        assert_eq!(reading.reset_at, reading.windows[1].reset_at);
+    }
+
+    #[test]
+    fn healthy_windows_keep_the_configured_display_mode() {
+        for (mode, expected) in [
+            ("most_constrained", 10.0),
+            ("nearest_reset", 75.0),
+            ("primary", 75.0),
+            ("secondary", 10.0),
+        ] {
+            let reading = reading_from_response(response(25.0, 90.0, false), mode);
+            assert_eq!(reading.value, Value::Percent(expected), "mode={mode}");
+            assert_eq!(
+                reading.state,
+                if expected <= 25.0 {
+                    State::Warning
+                } else {
+                    State::Ok
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn global_reached_flag_sets_critical_state_without_marking_each_window() {
+        let reading = reading_from_response(response(25.0, 90.0, true), "most_constrained");
+        assert_eq!(reading.value, Value::Percent(10.0));
+        assert_eq!(reading.state, State::Critical);
+        assert!(reading.windows.iter().all(|window| !window.limit_reached));
+    }
 }
