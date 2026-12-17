@@ -20,6 +20,7 @@ use crate::diagnose;
 use crate::format::{row_reset, row_value};
 use crate::i18n::{self, Lang};
 use crate::models::{ProviderId, Reading, State};
+use crate::monitors::{self, Monitor};
 use crate::native_interop::{
     self, Color, TIMER_COUNTDOWN, TIMER_POLL, TIMER_RESET_POLL, WM_APP_TRAY,
     WM_APP_UPDATE_CHECKED, WM_APP_UPDATE_INSTALLED, WM_APP_USAGE_UPDATED,
@@ -69,6 +70,8 @@ const IDM_MODEL_OPENROUTER: u16 = 66;
 const IDM_OPENROUTER_WEB: u16 = 70;
 const IDM_OPENROUTER_KEY: u16 = 71;
 const IDM_OPENROUTER_REMOVE_KEY: u16 = 72;
+const IDM_MONITOR_FIRST: u16 = 100;
+const IDM_MONITOR_LAST: u16 = 355;
 
 static CURRENT_DPI: AtomicU32 = AtomicU32::new(96);
 static STATE: Mutex<Option<AppState>> = Mutex::new(None);
@@ -92,7 +95,7 @@ struct AppState {
     hwnd: SendHwnd,
     tip_hwnd: SendHwnd,
     taskbar_hwnd: Option<HWND>,
-    embedded: bool,
+    monitor: Option<Monitor>,
     is_dark: bool,
     config: Config,
     config_path: PathBuf,
@@ -100,7 +103,6 @@ struct AppState {
     poll_interval_ms: u32,
     polling: bool,
     poll_again: bool,
-    taskbar_index: usize,
     tray_offset: i32,
     widget_width: i32,
     widget_height: i32,
@@ -284,7 +286,7 @@ pub fn run() {
                 hwnd: SendHwnd::from_hwnd(hwnd),
                 tip_hwnd: SendHwnd::from_hwnd(tip_hwnd),
                 taskbar_hwnd: None,
-                embedded: false,
+                monitor: None,
                 is_dark,
                 config: config.clone(),
                 config_path,
@@ -292,7 +294,6 @@ pub fn run() {
                 poll_interval_ms: (config.poll_interval_secs * 1000) as u32,
                 polling: false,
                 poll_again: false,
-                taskbar_index: config.position.taskbar_index,
                 tray_offset: config.position.offset,
                 widget_width: sc(WIDGET_MIN_WIDTH),
                 widget_height: sc(WIDGET_HEIGHT),
@@ -314,9 +315,7 @@ pub fn run() {
             crate::openrouter_webview::start();
         }
 
-        if config.display.dock == "taskbar" {
-            attach_to_taskbar(hwnd, config.position.taskbar_index);
-        }
+        recover_taskbar_attachment(hwnd, &monitors::find(), &native_interop::find_taskbars());
         position_window();
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         render_widget();
@@ -480,106 +479,86 @@ fn layout_widget(hdc: HDC, readings: &[Reading], config: &Config) -> WidgetLayou
     }
 }
 
-fn attach_to_taskbar(hwnd: HWND, requested_index: usize) -> bool {
-    let taskbars = native_interop::find_taskbars();
-    if taskbars.is_empty() {
-        diagnose::log("taskbar not found; using floating window");
-        if let Some(state) = lock_state().as_mut() {
-            state.embedded = false;
-            state.taskbar_hwnd = None;
-        }
-        return false;
-    }
-    let index = requested_index.min(taskbars.len() - 1);
-    let taskbar = taskbars[index];
-    diagnose::log(format!(
-        "attach taskbar hwnd={:?} rect=({},{},{},{})",
-        taskbar.hwnd, taskbar.rect.left, taskbar.rect.top, taskbar.rect.right, taskbar.rect.bottom
-    ));
-    let embedded = native_interop::embed_in_taskbar(hwnd, taskbar.hwnd);
-    if !embedded {
-        diagnose::log("SetParent(taskbar) was denied; using taskbar overlay");
-        if let Some(state) = lock_state().as_mut() {
-            state.embedded = false;
-            state.taskbar_hwnd = Some(taskbar.hwnd);
-            state.taskbar_index = index;
-        }
-        return false;
-    }
+fn attach_to_monitor(
+    hwnd: HWND,
+    monitor: Option<&Monitor>,
+    taskbars: &[native_interop::TaskbarWindow],
+    taskbar_mode: bool,
+) {
+    let taskbar = monitor
+        .filter(|_| taskbar_mode)
+        .and_then(|monitor| monitors::taskbar(monitor, taskbars));
+    // Keep ownership of the window: Explorer destroys child windows when a
+    // disconnected display's taskbar disappears.
+    native_interop::detach_from_taskbar(hwnd);
     if let Some(state) = lock_state().as_mut() {
-        state.taskbar_hwnd = Some(taskbar.hwnd);
-        state.embedded = true;
-        state.taskbar_index = index;
+        state.monitor = monitor.cloned();
+        state.taskbar_hwnd = taskbar.map(|taskbar| taskbar.hwnd);
     }
-    diagnose::log(format!("embedded into taskbar index={index}"));
-    true
+}
+
+fn recover_taskbar_attachment(
+    hwnd: HWND,
+    monitors: &[Monitor],
+    taskbars: &[native_interop::TaskbarWindow],
+) {
+    let (monitor, taskbar_mode) = {
+        let state = lock_state();
+        let Some(state) = state.as_ref() else {
+            return;
+        };
+        let monitor = monitors::selected(monitors, &state.config.position);
+        let taskbar_mode = state.config.display.dock == "taskbar";
+        let taskbar = monitor
+            .filter(|_| taskbar_mode)
+            .and_then(|monitor| monitors::taskbar(monitor, taskbars));
+        let unchanged = match (state.monitor.as_ref(), monitor) {
+            (Some(current), Some(selected)) => {
+                current.id == selected.id
+                    && current.rect == selected.rect
+                    && current.work == selected.work
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        if unchanged
+            && state.taskbar_hwnd == taskbar.map(|taskbar| taskbar.hwnd)
+            && unsafe { GetParent(hwnd).is_err() }
+        {
+            return;
+        }
+        (monitor.cloned(), taskbar_mode)
+    };
+    attach_to_monitor(hwnd, monitor.as_ref(), taskbars, taskbar_mode);
 }
 
 fn position_window() {
     refresh_dpi();
-    let (hwnd, embedded, offset, taskbar_hwnd, config, width, height) = {
+    let (hwnd, offset, taskbar_hwnd, monitor, width, height) = {
         let state = lock_state();
         let Some(state) = state.as_ref() else {
             return;
         };
         (
             state.hwnd.to_hwnd(),
-            state.embedded,
             state.tray_offset,
             state.taskbar_hwnd,
-            state.config.clone(),
+            state.monitor.clone(),
             state.widget_width,
             state.widget_height,
         )
     };
-
-
-    if !embedded {
-        if config.display.dock == "taskbar" {
-            if let Some(taskbar_hwnd) = taskbar_hwnd {
-                position_taskbar_overlay(hwnd, taskbar_hwnd, width, height, offset);
-                return;
-            }
-        }
-        position_floating(hwnd, width, height, offset);
-        return;
+    if let Some(taskbar) = taskbar_hwnd {
+        position_taskbar_overlay(hwnd, taskbar, width, height, offset);
+    } else {
+        position_floating(
+            hwnd,
+            width,
+            height,
+            offset,
+            monitor.map(|monitor| monitor.work),
+        );
     }
-    let taskbar_hwnd = taskbar_hwnd.unwrap();
-    let taskbar_rect = match native_interop::get_taskbar_rect(taskbar_hwnd)
-        .or_else(|| native_interop::get_window_rect_safe(taskbar_hwnd))
-    {
-        Some(rect) => rect,
-        None => {
-            diagnose::log("position_window: unable to query taskbar rect");
-            return;
-        }
-    };
-    let tray_left = taskbar_tray_left(taskbar_hwnd, taskbar_rect);
-    let max_offset = (tray_left - taskbar_rect.left - width).max(0);
-    let offset = offset.clamp(0, max_offset);
-    let changed = {
-        let mut state = lock_state();
-        match state.as_mut() {
-            Some(state) => {
-                if state.tray_offset != offset {
-                    state.tray_offset = offset;
-                    state.config.position.offset = offset;
-                    true
-                } else {
-                    false
-                }
-            }
-            None => false,
-        }
-    };
-    if changed {
-        save_config();
-    }
-
-    let y = taskbar_rect.top
-        + ((taskbar_rect.bottom - taskbar_rect.top - height) / 2).max(0);
-    let x = tray_left - taskbar_rect.left - width - offset;
-    native_interop::move_window(hwnd, x, y - taskbar_rect.top, width, height);
 }
 
 fn taskbar_tray_left(taskbar_hwnd: HWND, taskbar_rect: RECT) -> i32 {
@@ -589,8 +568,7 @@ fn taskbar_tray_left(taskbar_hwnd: HWND, taskbar_rect: RECT) -> i32 {
         .unwrap_or(taskbar_rect.right)
 }
 
-/// Fallback when Windows refuses SetParent: overlay the taskbar exactly where
-/// the child widget would sit, immediately left of the notification area.
+/// Overlay the selected taskbar immediately left of its notification area.
 fn position_taskbar_overlay(
     hwnd: HWND,
     taskbar_hwnd: HWND,
@@ -631,19 +609,21 @@ fn position_taskbar_overlay(
             y,
             width,
             height,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            SWP_NOACTIVATE,
         );
     }
 }
 
-fn position_floating(hwnd: HWND, width: i32, height: i32, offset: i32) {
+fn position_floating(hwnd: HWND, width: i32, height: i32, offset: i32, work: Option<RECT>) {
     unsafe {
         let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        let work = if GetMonitorInfoW(monitor, &mut info).as_bool() {
+        let work = if let Some(work) = work {
+            work
+        } else if GetMonitorInfoW(monitor, &mut info).as_bool() {
             info.rcWork
         } else {
             RECT {
@@ -653,8 +633,9 @@ fn position_floating(hwnd: HWND, width: i32, height: i32, offset: i32) {
                 bottom: GetSystemMetrics(SM_CYSCREEN),
             }
         };
-        let x = work.right - width - sc(24) - offset;
-        let y = work.bottom - height - sc(24);
+        let max_offset = (work.right - work.left - width - sc(24)).max(0);
+        let x = (work.right - width - sc(24) - offset.clamp(0, max_offset)).max(work.left);
+        let y = (work.bottom - height - sc(24)).max(work.top);
         let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE);
     }
 }
@@ -1561,6 +1542,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_ERASEBKGND => LRESULT(1),
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+            recover_taskbar_attachment(hwnd, &monitors::find(), &native_interop::find_taskbars());
             refresh_dpi();
             position_window();
             render_widget();
@@ -1578,18 +1560,8 @@ unsafe extern "system" fn wnd_proc(
                 TIMER_COUNTDOWN => render_widget(),
                 TIMER_RESET_POLL => spawn_poll(hwnd),
                 TIMER_REPOSITION => {
-                    let taskbar = lock_state()
-                        .as_ref()
-                        .and_then(|state| state.taskbar_hwnd);
-                    if let Some(taskbar) = taskbar {
-                        if !native_interop::find_taskbars()
-                            .iter()
-                            .any(|candidate| candidate.hwnd == taskbar)
-                        {
-                            attach_to_taskbar(hwnd, 0);
-                        }
-                        position_window();
-                    }
+                    recover_taskbar_attachment(hwnd, &monitors::find(), &native_interop::find_taskbars());
+                    position_window();
                 }
                 TIMER_THEME => {
                     let changed = {
@@ -1665,7 +1637,7 @@ unsafe extern "system" fn wnd_proc(
                     .unwrap_or(false)
             };
             if dragging {
-                drag_widget(hwnd);
+                drag_widget();
                 return LRESULT(0);
             }
 
@@ -1772,67 +1744,19 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
-fn drag_widget(hwnd: HWND) {
+fn drag_widget() {
     let mut point = POINT::default();
     let _ = unsafe { GetCursorPos(&mut point) };
-    let (width, taskbar, embedded) = {
-        let state = lock_state();
-        let Some(state) = state.as_ref() else {
-            return;
-        };
-        (state.widget_width, state.taskbar_hwnd, state.embedded)
-    };
-    let Some(taskbar) = taskbar else {
-        return;
-    };
-    let Some(taskbar_rect) = native_interop::get_taskbar_rect(taskbar)
-        .or_else(|| native_interop::get_window_rect_safe(taskbar))
-    else {
-        return;
-    };
-    let tray_left = taskbar_tray_left(taskbar, taskbar_rect);
-    drag_widget_to(hwnd, point, width, taskbar_rect, embedded, tray_left);
-}
-
-fn drag_widget_to(
-    hwnd: HWND,
-    point: POINT,
-    width: i32,
-    taskbar_rect: RECT,
-    embedded: bool,
-    tray_left: i32,
-) {
-    let max_offset = (tray_left - taskbar_rect.left - width).max(0);
-    let (new_offset, height) = {
+    {
         let mut state = lock_state();
         let Some(state) = state.as_mut() else {
             return;
         };
         let delta = state.drag_start_mouse_x - point.x;
-        let offset = (state.drag_start_offset + delta).clamp(0, max_offset);
-        state.tray_offset = offset;
-        state.config.position.offset = offset;
-        (offset, state.widget_height)
-    };
-    let y = taskbar_rect.top
-        + ((taskbar_rect.bottom - taskbar_rect.top - height) / 2).max(0);
-    if embedded {
-        let x = tray_left - taskbar_rect.left - width - new_offset;
-        native_interop::move_window(hwnd, x, y - taskbar_rect.top, width, height);
-    } else {
-        let x = tray_left - width - new_offset;
-        let _ = unsafe {
-            SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                x,
-                y,
-                width,
-                height,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            )
-        };
+        state.tray_offset = state.drag_start_offset.saturating_add(delta).max(0);
+        state.config.position.offset = state.tray_offset;
     }
+    position_window();
 }
 
 fn finish_drag() {
@@ -1882,6 +1806,7 @@ fn toggle_widget(hwnd: HWND) {
 }
 
 fn show_context_menu(hwnd: HWND) {
+    let monitors = monitors::find();
     let (interval, config) = {
         let state = lock_state();
         match state.as_ref() {
@@ -1940,6 +1865,9 @@ fn show_context_menu(hwnd: HWND) {
             }
         }
         append_submenu(settings_menu, models_menu, ui.models);
+        if let Some(monitor_menu) = create_monitor_menu(&monitors, &config.position) {
+            append_submenu(settings_menu, monitor_menu, ui.monitor);
+        }
 
         let auto_flags = if autostart_enabled {
             MF_CHECKED
@@ -1998,8 +1926,51 @@ fn show_context_menu(hwnd: HWND) {
             menu, models_menu, openrouter_index, IDM_MODEL_OPENROUTER, hwnd, point,
         );
         let _ = DestroyMenu(menu);
-        handle_menu_command(hwnd, command);
+        if (IDM_MONITOR_FIRST..=IDM_MONITOR_LAST).contains(&command) {
+            if let Some(monitor) = monitors.get((command - IDM_MONITOR_FIRST) as usize) {
+                set_monitor(hwnd, &monitor.id, &monitors::find(), &native_interop::find_taskbars());
+            }
+        } else {
+            handle_menu_command(hwnd, command);
+        }
     }
+}
+
+unsafe fn create_monitor_menu(
+    monitors: &[Monitor],
+    position: &config::PositionConfig,
+) -> Option<HMENU> {
+    if monitors.len() <= 1 {
+        return None;
+    }
+    let menu = CreatePopupMenu().ok()?;
+    let selected = monitors::selected(monitors, position);
+    for (index, monitor) in monitors
+        .iter()
+        .take((IDM_MONITOR_LAST - IDM_MONITOR_FIRST + 1) as usize)
+        .enumerate()
+    {
+        let flags = if selected.is_some_and(|selected| selected.id == monitor.id) {
+            MF_CHECKED
+        } else {
+            MENU_ITEM_FLAGS(0)
+        };
+        let primary = if monitor.primary {
+            format!(" ({})", i18n::s().primary_monitor)
+        } else {
+            String::new()
+        };
+        let label = format!(
+            "{} {}{} — {} × {}",
+            i18n::s().monitor,
+            monitor.number,
+            primary,
+            monitor.rect.right - monitor.rect.left,
+            monitor.rect.bottom - monitor.rect.top
+        );
+        append_menu(menu, flags, IDM_MONITOR_FIRST + index as u16, &label);
+    }
+    Some(menu)
 }
 
 unsafe fn append_menu(menu: HMENU, flags: MENU_ITEM_FLAGS, id: u16, label: &str) {
@@ -2055,7 +2026,7 @@ fn handle_menu_command(hwnd: HWND, id: u16) {
         IDM_LANG_HI => set_language(hwnd, "hi"),
         IDM_LANG_FR => set_language(hwnd, "fr"),
         IDM_LANG_RU => set_language(hwnd, "ru"),
-        IDM_RESET_POSITION => reset_position(hwnd),
+        IDM_RESET_POSITION => reset_position(hwnd, &monitors::find(), &native_interop::find_taskbars()),
         _ => {}
     }
 }
@@ -2177,19 +2148,52 @@ fn connect_openrouter_key(hwnd: HWND) {
     }
 }
 
-fn reset_position(hwnd: HWND) {
-    {
+fn set_monitor(
+    hwnd: HWND,
+    id: &str,
+    monitors: &[Monitor],
+    taskbars: &[native_interop::TaskbarWindow],
+) {
+    if let Some(state) = lock_state().as_mut() {
+        state.config.position.monitor_id = id.to_string();
+    }
+    reset_position(hwnd, monitors, taskbars);
+}
+
+fn reset_position(hwnd: HWND, monitors: &[Monitor], taskbars: &[native_interop::TaskbarWindow]) {
+    hide_tooltip();
+    let (monitor, taskbar_mode) = {
         let mut state = lock_state();
         let Some(state) = state.as_mut() else {
             return;
         };
+        state.dragging = false;
+        state.widget_visible = true;
         state.tray_offset = 0;
         state.config.position.offset = 0;
+        let monitor = monitors::selected(monitors, &state.config.position);
+        state.config.position.monitor_id = monitor
+            .map(|monitor| monitor.id.clone())
+            .unwrap_or_default();
+        state.config.position.taskbar_index = monitor
+            .and_then(|selected| {
+                monitors
+                    .iter()
+                    .position(|monitor| monitor.id == selected.id)
+            })
+            .unwrap_or(0);
+        (monitor.cloned(), state.config.display.dock == "taskbar")
+    };
+    unsafe {
+        if GetCapture() == hwnd {
+            let _ = ReleaseCapture();
+        }
     }
-    save_config();
+    attach_to_monitor(hwnd, monitor.as_ref(), taskbars, taskbar_mode);
     position_window();
     let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
     render_widget();
+    save_config();
 }
 
 fn check_updates(hwnd: HWND) {
@@ -2372,7 +2376,7 @@ mod tests {
     use windows::core::w;
 
     #[test]
-    fn drag_messages_complete_without_relocking_state() {
+    fn drag_and_taskbar_recovery_complete_without_relocking_state() {
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || unsafe {
             let instance = GetModuleHandleW(PCWSTR::null()).unwrap();
@@ -2417,7 +2421,7 @@ mod tests {
                 hwnd: SendHwnd::from_hwnd(hwnd),
                 tip_hwnd: SendHwnd::from_hwnd(HWND::default()),
                 taskbar_hwnd: Some(taskbar),
-                embedded: false,
+                monitor: None,
                 is_dark: true,
                 config: Config::default(),
                 config_path: config_path.clone(),
@@ -2425,7 +2429,6 @@ mod tests {
                 poll_interval_ms: 120_000,
                 polling: false,
                 poll_again: false,
-                taskbar_index: 0,
                 tray_offset: 0,
                 widget_width: 140,
                 widget_height: 42,
@@ -2466,8 +2469,7 @@ mod tests {
                 "a stationary click must not write config"
             );
             assert_ne!(GetCapture(), hwnd);
-            for embedded in [false, true] {
-                lock_state().as_mut().unwrap().embedded = embedded;
+            for _ in 0..2 {
                 SendMessageW(hwnd, WM_LBUTTONDOWN, WPARAM(1), LPARAM(0));
                 assert!(lock_state().as_ref().unwrap().dragging);
                 {
@@ -2506,6 +2508,158 @@ mod tests {
             SendMessageW(hwnd, WM_CANCELMODE, WPARAM(0), LPARAM(0));
             assert!(!lock_state().as_ref().unwrap().dragging);
             let _ = ReleaseCapture();
+
+            let second_taskbar = create(w!("Shell_SecondaryTrayWnd"));
+            MoveWindow(second_taskbar, 100, 400, 1800, 48, true).unwrap();
+            let taskbars = [taskbar, second_taskbar].map(|hwnd| native_interop::TaskbarWindow {
+                hwnd,
+                rect: native_interop::get_window_rect_safe(hwnd).unwrap(),
+            });
+            let monitors = [
+                Monitor {
+                    id: "screen-1".into(),
+                    number: 1,
+                    primary: true,
+                    rect: RECT {
+                        left: 0,
+                        top: 0,
+                        right: 1800,
+                        bottom: 400,
+                    },
+                    work: RECT {
+                        left: 0,
+                        top: 48,
+                        right: 1800,
+                        bottom: 400,
+                    },
+                },
+                Monitor {
+                    id: "screen-2".into(),
+                    number: 2,
+                    primary: false,
+                    rect: RECT {
+                        left: 100,
+                        top: 400,
+                        right: 1900,
+                        bottom: 800,
+                    },
+                    work: RECT {
+                        left: 100,
+                        top: 448,
+                        right: 1900,
+                        bottom: 800,
+                    },
+                },
+            ];
+            assert!(
+                create_monitor_menu(&monitors[..1], &config::PositionConfig::default()).is_none()
+            );
+            let menu = create_monitor_menu(&monitors, &config::PositionConfig::default()).unwrap();
+            assert_eq!(GetMenuItemCount(menu), 2);
+            assert_ne!(
+                GetMenuState(menu, IDM_MONITOR_FIRST as u32, MF_BYCOMMAND) & MF_CHECKED.0,
+                0
+            );
+            DestroyMenu(menu).unwrap();
+
+            reset_position(hwnd, &monitors, &taskbars);
+            assert_eq!(
+                lock_state()
+                    .as_ref()
+                    .unwrap()
+                    .monitor
+                    .as_ref()
+                    .unwrap()
+                    .number,
+                1
+            );
+            assert_eq!(lock_state().as_ref().unwrap().taskbar_hwnd, Some(taskbar));
+            set_monitor(hwnd, "screen-2", &monitors, &taskbars);
+            assert!(GetParent(hwnd).is_err());
+            assert_eq!(
+                lock_state().as_ref().unwrap().taskbar_hwnd,
+                Some(second_taskbar)
+            );
+            let saved: Config =
+                serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+            assert_eq!(saved.position.monitor_id, "screen-2");
+            assert_eq!(saved.position.taskbar_index, 1);
+            let width = lock_state().as_ref().unwrap().widget_width;
+            assert_eq!(
+                native_interop::get_window_rect_safe(hwnd).unwrap().left,
+                1900 - width
+            );
+
+            // Reordering enumeration must not change the selected physical screen.
+            recover_taskbar_attachment(
+                hwnd,
+                &[monitors[1].clone(), monitors[0].clone()],
+                &[taskbars[1], taskbars[0]],
+            );
+            assert_eq!(
+                lock_state().as_ref().unwrap().taskbar_hwnd,
+                Some(second_taskbar)
+            );
+
+            // Temporary disconnection keeps the preference and falls back to Monitor 1.
+            recover_taskbar_attachment(hwnd, &monitors[..1], &taskbars[..1]);
+            assert_eq!(lock_state().as_ref().unwrap().taskbar_hwnd, Some(taskbar));
+            assert_eq!(
+                lock_state().as_ref().unwrap().config.position.monitor_id,
+                "screen-2"
+            );
+            recover_taskbar_attachment(hwnd, &monitors, &taskbars);
+            assert_eq!(
+                lock_state().as_ref().unwrap().taskbar_hwnd,
+                Some(second_taskbar)
+            );
+
+            // A selected screen without a taskbar still gets a visible widget.
+            recover_taskbar_attachment(hwnd, &monitors, &[]);
+            position_window();
+            assert!(lock_state().as_ref().unwrap().taskbar_hwnd.is_none());
+            assert!(GetParent(hwnd).is_err());
+            let rect = native_interop::get_window_rect_safe(hwnd).unwrap();
+            assert!(rect.left >= monitors[1].work.left && rect.right <= monitors[1].work.right);
+            assert!(rect.top >= monitors[1].work.top && rect.bottom <= monitors[1].work.bottom);
+            recover_taskbar_attachment(hwnd, &monitors, &taskbars);
+
+            // Reset during disconnection commits the available screen, clears drag
+            // capture and offset, and does not jump back when the old screen returns.
+            SendMessageW(hwnd, WM_LBUTTONDOWN, WPARAM(1), LPARAM(0));
+            reset_position(hwnd, &monitors[..1], &taskbars[..1]);
+            assert_ne!(GetCapture(), hwnd);
+            assert!(!lock_state().as_ref().unwrap().dragging);
+            assert!(lock_state().as_ref().unwrap().widget_visible);
+            assert_eq!(lock_state().as_ref().unwrap().tray_offset, 0);
+            let saved: Config =
+                serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+            assert_eq!(saved.position.monitor_id, "screen-1");
+            assert_eq!(saved.position.taskbar_index, 0);
+            assert_eq!(saved.position.offset, 0);
+            recover_taskbar_attachment(hwnd, &monitors, &taskbars);
+            assert_eq!(lock_state().as_ref().unwrap().taskbar_hwnd, Some(taskbar));
+
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            recover_taskbar_attachment(hwnd, &monitors, &taskbars);
+            position_window();
+            assert!(!IsWindowVisible(hwnd).as_bool());
+
+            // Losing Explorer's taskbar must not destroy our window.
+            set_monitor(hwnd, "screen-2", &monitors, &taskbars);
+            DestroyWindow(second_taskbar).unwrap();
+            assert!(IsWindow(hwnd).as_bool());
+            recover_taskbar_attachment(hwnd, &monitors[..1], &taskbars[..1]);
+            assert_eq!(lock_state().as_ref().unwrap().taskbar_hwnd, Some(taskbar));
+
+            lock_state().as_mut().unwrap().config.display.dock = "floating".to_string();
+            reset_position(hwnd, &monitors[..1], &taskbars[..1]);
+            assert!(lock_state().as_ref().unwrap().taskbar_hwnd.is_none());
+            assert!(GetParent(hwnd).is_err());
+            assert_eq!(
+                lock_state().as_ref().unwrap().config.display.dock,
+                "floating"
+            );
             *lock_state() = None;
             let _ = DestroyWindow(hwnd);
             let _ = DestroyWindow(taskbar);

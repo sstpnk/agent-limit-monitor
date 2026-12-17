@@ -45,14 +45,6 @@ pub fn find_taskbars() -> Vec<TaskbarWindow> {
     unsafe {
         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut taskbars as *mut _ as isize));
     }
-    taskbars.sort_by_key(|taskbar| {
-        (
-            taskbar.rect.top,
-            taskbar.rect.left,
-            taskbar.rect.bottom,
-            taskbar.rect.right,
-        )
-    });
     taskbars
 }
 
@@ -127,47 +119,12 @@ pub fn get_window_rect_safe(hwnd: HWND) -> Option<RECT> {
     }
 }
 
-/// Embed our window as a child of the taskbar. Returns true when the parent
-/// actually changed. The app manifest is required for layered child windows on
-/// the Windows 11 raised desktop.
-pub fn embed_in_taskbar(hwnd: HWND, taskbar_hwnd: HWND) -> bool {
+pub fn detach_from_taskbar(hwnd: HWND) {
     unsafe {
-        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
-        let _ = SetWindowLongW(
-            hwnd,
-            GWL_EXSTYLE,
-            (ex_style | WS_EX_TOOLWINDOW.0 as i32 | WS_EX_NOACTIVATE.0 as i32)
-                & !(WS_EX_TOPMOST.0 as i32),
-        );
-
+        let _ = SetParent(hwnd, HWND::default());
         let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-        let new_style = (style & !WS_POPUP_STYLE) | WS_CHILD_STYLE | WS_CLIPSIBLINGS_STYLE;
-        let _ = SetWindowLongW(hwnd, GWL_STYLE, new_style as i32);
-
-        let _ = SetParent(hwnd, taskbar_hwnd);
-        if GetParent(hwnd).ok() == Some(taskbar_hwnd) {
-            // Windows 11 can leave a reparented layered surface below the
-            // taskbar's DirectComposition visual. Rebind it once.
-            let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
-            if ex_style & WS_EX_LAYERED.0 as i32 != 0 {
-                let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style & !(WS_EX_LAYERED.0 as i32));
-                let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style);
-            }
-            true
-        } else {
-            let _ = SetParent(hwnd, HWND::default());
-            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-            let restored = (style & !(WS_CHILD_STYLE | WS_CLIPSIBLINGS_STYLE)) | WS_POPUP_STYLE;
-            let _ = SetWindowLongW(hwnd, GWL_STYLE, restored as i32);
-            false
-        }
-    }
-}
-
-/// Move the window
-pub fn move_window(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
-    unsafe {
-        let _ = MoveWindow(hwnd, x, y, w, h, true);
+        let restored = (style & !(WS_CHILD_STYLE | WS_CLIPSIBLINGS_STYLE)) | WS_POPUP_STYLE;
+        let _ = SetWindowLongW(hwnd, GWL_STYLE, restored as i32);
     }
 }
 

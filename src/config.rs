@@ -189,6 +189,7 @@ impl Default for DisplayConfig {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PositionConfig {
+    pub monitor_id: String,
     pub taskbar_index: usize,
     pub offset: i32,
 }
@@ -196,6 +197,7 @@ pub struct PositionConfig {
 impl Default for PositionConfig {
     fn default() -> Self {
         Self {
+            monitor_id: String::new(),
             taskbar_index: 0,
             offset: 0,
         }
@@ -205,7 +207,6 @@ impl Default for PositionConfig {
 impl Config {
     pub fn sanitize(&mut self) {
         self.poll_interval_secs = self.poll_interval_secs.clamp(30, 3600);
-        self.position.taskbar_index = self.position.taskbar_index.min(8);
         self.position.offset = self.position.offset.max(0);
         if self.display.labels != "short" {
             self.display.labels = "full".to_string();

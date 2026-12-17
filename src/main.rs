@@ -8,6 +8,7 @@ mod format;
 mod http;
 mod i18n;
 mod models;
+mod monitors;
 mod native_interop;
 mod openrouter_webview;
 mod openrouter_key_dialog;
