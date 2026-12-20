@@ -1,5 +1,5 @@
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::Shell::{SHAppBarMessage, ABM_GETTASKBARPOS, APPBARDATA};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -54,34 +54,24 @@ pub fn find_taskbars() -> Vec<TaskbarWindow> {
 /// area below several implementation windows, so looking only at direct
 /// children of `Shell_TrayWnd` is not reliable.
 pub fn find_descendant_window(parent: HWND, class_name: &str) -> Option<HWND> {
-    struct Search<'a> {
-        class_name: &'a str,
-        found: Option<HWND>,
-    }
-
-    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let search = unsafe { &mut *(lparam.0 as *mut Search<'_>) };
-        let mut name = [0u16; 64];
-        let len = unsafe { GetClassNameW(hwnd, &mut name) };
-        if len > 0 && String::from_utf16_lossy(&name[..len as usize]) == search.class_name {
-            search.found = Some(hwnd);
-            return BOOL(0);
+    // EnumChildWindows also omits Explorer's immersive-band children while
+    // Start is open. Walk direct children without that enumeration filter.
+    let mut parents = vec![parent];
+    while let Some(parent) = parents.pop() {
+        let mut after = HWND::default();
+        while let Ok(child) = unsafe {
+            FindWindowExW(parent, after, PCWSTR::null(), PCWSTR::null())
+        } {
+            after = child;
+            let mut name = [0u16; 64];
+            let len = unsafe { GetClassNameW(child, &mut name) };
+            if len > 0 && String::from_utf16_lossy(&name[..len as usize]) == class_name {
+                return Some(child);
+            }
+            parents.push(child);
         }
-        BOOL(1)
     }
-
-    let mut search = Search {
-        class_name,
-        found: None,
-    };
-    unsafe {
-        let _ = EnumChildWindows(
-            parent,
-            Some(enum_proc),
-            LPARAM(&mut search as *mut _ as isize),
-        );
-    }
-    search.found
+    None
 }
 
 /// Get taskbar position via SHAppBarMessage
@@ -123,10 +113,38 @@ pub fn get_window_rect_safe(hwnd: HWND) -> Option<RECT> {
 
 pub fn detach_from_taskbar(hwnd: HWND) {
     unsafe {
-        let _ = SetParent(hwnd, HWND::default());
+        if GetParent(hwnd).is_ok() {
+            let _ = SetParent(hwnd, HWND::default());
+        }
         let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
         let restored = (style & !(WS_CHILD_STYLE | WS_CLIPSIBLINGS_STYLE)) | WS_POPUP_STYLE;
-        let _ = SetWindowLongW(hwnd, GWL_STYLE, restored as i32);
+        if style != restored {
+            let _ = SetWindowLongW(hwnd, GWL_STYLE, restored as i32);
+        }
+    }
+}
+
+pub fn attach_to_taskbar(hwnd: HWND, taskbar: HWND) -> bool {
+    unsafe {
+        if GetParent(hwnd).ok() == Some(taskbar) {
+            return true;
+        }
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let _ = SetWindowLongW(
+            hwnd,
+            GWL_STYLE,
+            ((style & !WS_POPUP_STYLE) | WS_CHILD_STYLE | WS_CLIPSIBLINGS_STYLE) as i32,
+        );
+        let _ = SetParent(hwnd, taskbar);
+        if GetParent(hwnd).ok() == Some(taskbar) {
+            let _ = SetWindowPos(
+                hwnd, HWND_TOP, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            return true;
+        }
+        detach_from_taskbar(hwnd);
+        false
     }
 }
 
@@ -146,6 +164,12 @@ mod tests {
         let primary = unsafe { FindWindowW(PCWSTR(class_name.as_ptr()), PCWSTR::null()) }
             .expect("Explorer must be running");
         assert!(find_taskbars().iter().any(|taskbar| taskbar.hwnd == primary));
+        let tray = find_descendant_window(primary, "TrayNotifyWnd")
+            .expect("the primary taskbar notification area must remain discoverable");
+        let taskbar_rect = get_taskbar_rect(primary)
+            .or_else(|| get_window_rect_safe(primary)).unwrap();
+        let tray_rect = get_window_rect_safe(tray).unwrap();
+        assert!(tray_rect.left > taskbar_rect.left && tray_rect.right <= taskbar_rect.right);
     }
 }
 

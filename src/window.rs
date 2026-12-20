@@ -42,6 +42,7 @@ const TIMER_HOVER: usize = 11;
 const TIMER_THEME: usize = 12;
 const TIMER_TOPMOST: usize = 13;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+const WM_APP_WIDGET_DESTROYED: u32 = native_interop::WM_APP + 6;
 
 const IDM_REFRESH: u16 = 1;
 const IDM_EXIT: u16 = 2;
@@ -93,8 +94,10 @@ impl SendHwnd {
 
 struct AppState {
     hwnd: SendHwnd,
+    widget_hwnd: SendHwnd,
     tip_hwnd: SendHwnd,
     taskbar_hwnd: Option<HWND>,
+    taskbar_embedded: bool,
     monitor: Option<Monitor>,
     is_dark: bool,
     config: Config,
@@ -140,7 +143,7 @@ fn sc(px: i32) -> i32 {
 fn refresh_dpi() {
     let hwnd = lock_state()
         .as_ref()
-        .map(|state| state.hwnd.to_hwnd());
+        .map(|state| state.widget_hwnd.to_hwnd());
     if let Some(hwnd) = hwnd {
         let dpi = unsafe { GetDpiForWindow(hwnd) };
         if dpi > 0 {
@@ -180,7 +183,6 @@ pub fn run() {
         let widget_class = native_interop::wide_str("AgentLimitMonitor");
         let widget = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(wnd_proc),
             hInstance: HINSTANCE(hinstance.0),
             hIcon: large_icon,
@@ -222,7 +224,7 @@ pub fn run() {
 
         let title = native_interop::wide_str("Agent Limit Monitor");
         let hwnd = match CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             PCWSTR::from_raw(widget_class.as_ptr()),
             PCWSTR::from_raw(title.as_ptr()),
             WS_POPUP,
@@ -248,6 +250,15 @@ pub fn run() {
 
         set_window_icon(hwnd, large_icon, small_icon);
 
+        let widget_hwnd = match create_widget_window() {
+            Ok(widget) => widget,
+            Err(error) => {
+                diagnose::log_error("unable to create widget surface", error);
+                let _ = DestroyWindow(hwnd);
+                return;
+            }
+        };
+
         let tip_hwnd = match CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOPMOST,
             PCWSTR::from_raw(tip_class.as_ptr()),
@@ -265,6 +276,7 @@ pub fn run() {
             Ok(hwnd) => hwnd,
             Err(error) => {
                 diagnose::log_error("unable to create tooltip window", error);
+                let _ = DestroyWindow(widget_hwnd);
                 let _ = DestroyWindow(hwnd);
                 return;
             }
@@ -284,8 +296,10 @@ pub fn run() {
             let mut state = lock_state();
             *state = Some(AppState {
                 hwnd: SendHwnd::from_hwnd(hwnd),
+                widget_hwnd: SendHwnd::from_hwnd(widget_hwnd),
                 tip_hwnd: SendHwnd::from_hwnd(tip_hwnd),
                 taskbar_hwnd: None,
+                taskbar_embedded: false,
                 monitor: None,
                 is_dark,
                 config: config.clone(),
@@ -317,8 +331,8 @@ pub fn run() {
 
         recover_taskbar_attachment(hwnd, &monitors::find(), &native_interop::find_taskbars());
         position_window();
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         render_widget();
+        show_widget_if_enabled();
         sync_tray(hwnd);
 
         SetTimer(
@@ -479,6 +493,65 @@ fn layout_widget(hdc: HDC, readings: &[Reading], config: &Config) -> WidgetLayou
     }
 }
 
+fn create_widget_window() -> windows::core::Result<HWND> {
+    unsafe {
+        let instance = GetModuleHandleW(PCWSTR::null())?;
+        let class_name = native_interop::wide_str("AgentLimitMonitor.Widget");
+        if RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(widget_wnd_proc),
+            hInstance: instance.into(),
+            hCursor: LoadCursorW(HINSTANCE::default(), IDC_ARROW).unwrap_or_default(),
+            lpszClassName: PCWSTR(class_name.as_ptr()),
+            ..Default::default()
+        }) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+            return Err(windows::core::Error::from_win32());
+        }
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_NOPARENTNOTIFY,
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR::null(),
+            WS_POPUP,
+            0, 0, sc(WIDGET_MIN_WIDTH), sc(WIDGET_HEIGHT),
+            HWND::default(), HMENU::default(), instance, None,
+        )
+    }
+}
+
+fn ensure_widget_window() -> Option<HWND> {
+    let widget = lock_state().as_ref()?.widget_hwnd.to_hwnd();
+    if unsafe { IsWindow(widget).as_bool() } {
+        return Some(widget);
+    }
+    match create_widget_window() {
+        Ok(widget) => {
+            let mut state = lock_state();
+            let state = state.as_mut()?;
+            state.widget_hwnd = SendHwnd::from_hwnd(widget);
+            state.taskbar_hwnd = None;
+            state.taskbar_embedded = false;
+            Some(widget)
+        }
+        Err(error) => {
+            diagnose::log_error("unable to recreate widget surface", error);
+            None
+        }
+    }
+}
+
+fn show_widget_if_enabled() {
+    let window = lock_state().as_ref().map(|state| {
+        (state.widget_hwnd.to_hwnd(), state.widget_visible)
+    });
+    if let Some((widget, visible)) = window {
+        unsafe {
+            let currently_visible = GetWindowLongW(widget, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0;
+            if visible != currently_visible {
+                let _ = ShowWindow(widget, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+            }
+        }
+    }
+}
+
 fn attach_to_monitor(
     hwnd: HWND,
     monitor: Option<&Monitor>,
@@ -488,12 +561,23 @@ fn attach_to_monitor(
     let taskbar = monitor
         .filter(|_| taskbar_mode)
         .and_then(|monitor| monitors::taskbar(monitor, taskbars));
-    // Keep ownership of the window: Explorer destroys child windows when a
-    // disconnected display's taskbar disappears.
-    native_interop::detach_from_taskbar(hwnd);
+    let Some(widget) = ensure_widget_window() else { return; };
+    let embedded = taskbar.is_some_and(|taskbar| {
+        native_interop::attach_to_taskbar(widget, taskbar.hwnd)
+    });
+    if !embedded {
+        native_interop::detach_from_taskbar(widget);
+        unsafe {
+            let _ = SetWindowPos(widget, HWND_TOPMOST, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+    diagnose::log(format!("widget attachment: controller={hwnd:?} taskbar={:?} embedded={embedded}",
+        taskbar.map(|taskbar| taskbar.hwnd)));
     if let Some(state) = lock_state().as_mut() {
         state.monitor = monitor.cloned();
         state.taskbar_hwnd = taskbar.map(|taskbar| taskbar.hwnd);
+        state.taskbar_embedded = embedded;
     }
 }
 
@@ -502,6 +586,7 @@ fn recover_taskbar_attachment(
     monitors: &[Monitor],
     taskbars: &[native_interop::TaskbarWindow],
 ) {
+    let Some(widget) = ensure_widget_window() else { return; };
     let (monitor, taskbar_mode) = {
         let state = lock_state();
         let Some(state) = state.as_ref() else {
@@ -523,41 +608,70 @@ fn recover_taskbar_attachment(
         };
         if unchanged
             && state.taskbar_hwnd == taskbar.map(|taskbar| taskbar.hwnd)
-            && unsafe { GetParent(hwnd).is_err() }
+            && unsafe { GetParent(widget).ok() } == state.taskbar_hwnd.filter(|_| state.taskbar_embedded)
         {
             return;
         }
         (monitor.cloned(), taskbar_mode)
     };
     attach_to_monitor(hwnd, monitor.as_ref(), taskbars, taskbar_mode);
+    render_widget();
+    show_widget_if_enabled();
+    sync_tray(hwnd);
 }
 
 fn position_window() {
     refresh_dpi();
-    let (hwnd, offset, taskbar_hwnd, monitor, width, height) = {
+    let window = lock_state().as_ref().map(|state| {
+        (state.widget_hwnd.to_hwnd(), state.widget_width, state.widget_height)
+    });
+    let Some((widget, width, height)) = window else { return; };
+    let Some(rect) = widget_rect(width, height) else { return; };
+    let Some(current) = native_interop::get_window_rect_safe(widget) else { return; };
+    if current.left == rect.left && current.top == rect.top {
+        return;
+    }
+    let point = window_position(widget, rect);
+    unsafe {
+        // A layered surface is resized only when its new pixels are ready.
+        let _ = SetWindowPos(widget, HWND::default(), point.x, point.y, 0, 0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+fn window_position(hwnd: HWND, rect: RECT) -> POINT {
+    let mut point = POINT { x: rect.left, y: rect.top };
+    unsafe {
+        if let Ok(parent) = GetParent(hwnd) {
+            let _ = ScreenToClient(parent, &mut point);
+        }
+    }
+    point
+}
+
+fn widget_rect(width: i32, height: i32) -> Option<RECT> {
+    let (hwnd, offset, taskbar_hwnd, monitor) = {
         let state = lock_state();
         let Some(state) = state.as_ref() else {
-            return;
+            return None;
         };
         (
-            state.hwnd.to_hwnd(),
+            state.widget_hwnd.to_hwnd(),
             state.tray_offset,
             state.taskbar_hwnd,
             state.monitor.clone(),
-            state.widget_width,
-            state.widget_height,
         )
     };
     if let Some(taskbar) = taskbar_hwnd {
-        position_taskbar_overlay(hwnd, taskbar, width, height, offset);
+        taskbar_widget_rect(taskbar, width, height, offset)
     } else {
-        position_floating(
+        Some(floating_widget_rect(
             hwnd,
             width,
             height,
             offset,
             monitor.map(|monitor| monitor.work),
-        );
+        ))
     }
 }
 
@@ -569,17 +683,16 @@ fn taskbar_tray_left(taskbar_hwnd: HWND, taskbar_rect: RECT) -> i32 {
 }
 
 /// Overlay the selected taskbar immediately left of its notification area.
-fn position_taskbar_overlay(
-    hwnd: HWND,
+fn taskbar_widget_rect(
     taskbar_hwnd: HWND,
     width: i32,
     height: i32,
     offset: i32,
-) {
+) -> Option<RECT> {
     let Some(taskbar_rect) = native_interop::get_taskbar_rect(taskbar_hwnd)
         .or_else(|| native_interop::get_window_rect_safe(taskbar_hwnd))
     else {
-        return;
+        return None;
     };
     let tray_left = taskbar_tray_left(taskbar_hwnd, taskbar_rect);
     let max_offset = (tray_left - taskbar_rect.left - width).max(0);
@@ -601,20 +714,10 @@ fn position_taskbar_overlay(
     let x = tray_left - width - offset;
     let y = taskbar_rect.top
         + ((taskbar_rect.bottom - taskbar_rect.top - height) / 2).max(0);
-    unsafe {
-        let _ = SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            x,
-            y,
-            width,
-            height,
-            SWP_NOACTIVATE,
-        );
-    }
+    Some(RECT { left: x, top: y, right: x + width, bottom: y + height })
 }
 
-fn position_floating(hwnd: HWND, width: i32, height: i32, offset: i32, work: Option<RECT>) {
+fn floating_widget_rect(hwnd: HWND, width: i32, height: i32, offset: i32, work: Option<RECT>) -> RECT {
     unsafe {
         let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO {
@@ -636,7 +739,7 @@ fn position_floating(hwnd: HWND, width: i32, height: i32, offset: i32, work: Opt
         let max_offset = (work.right - work.left - width - sc(24)).max(0);
         let x = (work.right - width - sc(24) - offset.clamp(0, max_offset)).max(work.left);
         let y = (work.bottom - height - sc(24)).max(work.top);
-        let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE);
+        RECT { left: x, top: y, right: x + width, bottom: y + height }
     }
 }
 
@@ -769,7 +872,7 @@ fn render_widget() {
             return;
         };
         (
-            state.hwnd.to_hwnd(),
+            state.widget_hwnd.to_hwnd(),
             state.is_dark,
             state.readings.clone(),
             state.config.clone(),
@@ -784,20 +887,11 @@ fn render_widget() {
     };
     let width = layout.width;
     let height = layout.height;
-    let resized = {
-        let mut state = lock_state();
-        match state.as_mut() {
-            Some(state) if state.widget_width != width || state.widget_height != height => {
-                state.widget_width = width;
-                state.widget_height = height;
-                true
-            }
-            _ => false,
-        }
-    };
-    if resized {
-        position_window();
+    if let Some(state) = lock_state().as_mut() {
+        state.widget_width = width;
+        state.widget_height = height;
     }
+    let Some(rect) = widget_rect(width, height) else { return; };
     let bg = if is_dark {
         Color::from_hex("#1C1C1C")
     } else {
@@ -805,7 +899,7 @@ fn render_widget() {
     };
 
     unsafe {
-        let screen = GetDC(hwnd);
+        let screen = GetDC(HWND::default());
         let mem = CreateCompatibleDC(screen);
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -824,7 +918,7 @@ fn render_widget() {
             CreateDIBSection(mem, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap_or_default();
         if dib.is_invalid() || bits.is_null() {
             let _ = DeleteDC(mem);
-            ReleaseDC(hwnd, screen);
+            ReleaseDC(HWND::default(), screen);
             return;
         }
         let old = SelectObject(mem, dib);
@@ -852,22 +946,24 @@ fn render_widget() {
             SourceConstantAlpha: 255,
             AlphaFormat: 1,
         };
-        let _ = UpdateLayeredWindow(
+        if let Err(error) = UpdateLayeredWindow(
             hwnd,
             screen,
-            None,
+            Some(&window_position(hwnd, rect)),
             Some(&size),
             mem,
             Some(&source),
             COLORREF(0),
             Some(&blend),
             ULW_ALPHA,
-        );
+        ) {
+            diagnose::log_error("unable to update widget surface", error);
+        }
 
         SelectObject(mem, old);
         let _ = DeleteObject(dib);
         let _ = DeleteDC(mem);
-        ReleaseDC(hwnd, screen);
+        ReleaseDC(HWND::default(), screen);
     }
 
     if is_tooltip_visible() {
@@ -1184,7 +1280,7 @@ fn render_tooltip() {
             state.tip_hwnd.to_hwnd(),
             state.readings.clone(),
             state.is_dark,
-            state.hwnd.to_hwnd(),
+            state.widget_hwnd.to_hwnd(),
         )
     };
     if !is_tooltip_visible() {
@@ -1523,6 +1619,53 @@ fn cursor_inside(hwnd: HWND) -> bool {
     }
 }
 
+unsafe extern "system" fn widget_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_NCHITTEST => LRESULT(HTCLIENT as isize),
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let mut paint = PAINTSTRUCT::default();
+            let _ = BeginPaint(hwnd, &mut paint);
+            let _ = EndPaint(hwnd, &paint);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            finish_drag();
+            hide_tooltip();
+            let controller = {
+                let mut state = lock_state();
+                state.as_mut().filter(|state| state.widget_hwnd.to_hwnd() == hwnd)
+                    .map(|state| {
+                        state.widget_hwnd = SendHwnd::from_hwnd(HWND::default());
+                        state.taskbar_embedded = false;
+                        state.hover_tracking = false;
+                        state.hwnd.to_hwnd()
+                    })
+            };
+            if let Some(controller) = controller {
+                let _ = PostMessageW(controller, WM_APP_WIDGET_DESTROYED, WPARAM(0), LPARAM(0));
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE | WM_MOUSELEAVE_MSG | WM_LBUTTONDOWN | WM_LBUTTONUP
+        | WM_RBUTTONUP | WM_DPICHANGED | WM_CAPTURECHANGED | WM_CANCELMODE => {
+            let controller = lock_state().as_ref().map(|state| state.hwnd.to_hwnd());
+            if let Some(controller) = controller {
+                SendMessageW(controller, msg, wparam, lparam)
+            } else {
+                LRESULT(0)
+            }
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -1530,6 +1673,11 @@ unsafe extern "system" fn wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_APP_WIDGET_DESTROYED => {
+            recover_taskbar_attachment(hwnd, &monitors::find(), &native_interop::find_taskbars());
+            sync_tray(hwnd);
+            LRESULT(0)
+        }
         // The widget is a per-pixel layered window.  Make its entire bounds
         // an input target, including the intentionally transparent background.
         WM_NCHITTEST => LRESULT(HTCLIENT as isize),
@@ -1600,7 +1748,8 @@ unsafe extern "system" fn wnd_proc(
                 }
                 TIMER_HOVER => {
                     let visible = is_tooltip_visible();
-                    if !visible && cursor_inside(hwnd) {
+                    let widget = lock_state().as_ref().map(|state| state.widget_hwnd.to_hwnd());
+                    if !visible && widget.is_some_and(cursor_inside) {
                         show_tooltip();
                     }
                     if let Some(state) = lock_state().as_mut() {
@@ -1658,7 +1807,8 @@ unsafe extern "system" fn wnd_proc(
                 let mut track = TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
                     dwFlags: TME_LEAVE,
-                    hwndTrack: hwnd,
+                    hwndTrack: lock_state().as_ref()
+                        .map(|state| state.widget_hwnd.to_hwnd()).unwrap_or_default(),
                     dwHoverTime: 0,
                 };
                 let _ = TrackMouseEvent(&mut track);
@@ -1692,7 +1842,10 @@ unsafe extern "system" fn wnd_proc(
                 state.drag_start_mouse_x = point.x;
                 state.drag_start_offset = state.tray_offset;
             }
-            let _ = SetCapture(hwnd);
+            let widget = lock_state().as_ref().map(|state| state.widget_hwnd.to_hwnd());
+            if let Some(widget) = widget {
+                let _ = SetCapture(widget);
+            }
             LRESULT(0)
         }
         WM_LBUTTONUP => {
@@ -1731,10 +1884,11 @@ unsafe extern "system" fn wnd_proc(
             let _ = KillTimer(hwnd, TIMER_THEME);
             let _ = KillTimer(hwnd, TIMER_HOVER);
             let _ = KillTimer(hwnd, TIMER_TOPMOST);
-            if let Some(tip) = lock_state()
-                .as_ref()
-                .map(|state| state.tip_hwnd.to_hwnd())
-            {
+            let windows = lock_state().take().map(|state| {
+                (state.widget_hwnd.to_hwnd(), state.tip_hwnd.to_hwnd())
+            });
+            if let Some((widget, tip)) = windows {
+                let _ = DestroyWindow(widget);
                 let _ = DestroyWindow(tip);
             }
             PostQuitMessage(0);
@@ -1766,7 +1920,7 @@ fn finish_drag() {
             Some(state) if state.dragging => {
                 state.dragging = false;
                 (
-                    state.hwnd.to_hwnd(),
+                    state.widget_hwnd.to_hwnd(),
                     state.tray_offset != state.drag_start_offset,
                 )
             }
@@ -1783,7 +1937,7 @@ fn finish_drag() {
     }
 }
 
-fn toggle_widget(hwnd: HWND) {
+fn toggle_widget(_hwnd: HWND) {
     let visible = {
         let mut state = lock_state();
         let Some(state) = state.as_mut() else {
@@ -1797,12 +1951,11 @@ fn toggle_widget(hwnd: HWND) {
     };
     if visible {
         position_window();
-        let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
         render_widget();
     } else {
         hide_tooltip();
-        let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
     }
+    show_widget_if_enabled();
 }
 
 fn show_context_menu(hwnd: HWND) {
@@ -2185,14 +2338,14 @@ fn reset_position(hwnd: HWND, monitors: &[Monitor], taskbars: &[native_interop::
         (monitor.cloned(), state.config.display.dock == "taskbar")
     };
     unsafe {
-        if GetCapture() == hwnd {
+        let widget = lock_state().as_ref().map(|state| state.widget_hwnd.to_hwnd());
+        if widget.is_some_and(|widget| GetCapture() == widget) {
             let _ = ReleaseCapture();
         }
     }
     attach_to_monitor(hwnd, monitor.as_ref(), taskbars, taskbar_mode);
-    position_window();
-    let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
     render_widget();
+    show_widget_if_enabled();
     save_config();
 }
 
@@ -2375,14 +2528,26 @@ mod tests {
     use std::time::Duration;
     use windows::core::w;
 
+    static POSITION_UPDATES: AtomicU32 = AtomicU32::new(0);
+
+    unsafe extern "system" fn observed_widget_proc(
+        hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_WINDOWPOSCHANGING {
+            POSITION_UPDATES.fetch_add(1, Ordering::Relaxed);
+        }
+        widget_wnd_proc(hwnd, msg, wparam, lparam)
+    }
+
     #[test]
     fn drag_and_taskbar_recovery_complete_without_relocking_state() {
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || unsafe {
             let instance = GetModuleHandleW(PCWSTR::null()).unwrap();
-            let classes: [(PCWSTR, WNDPROC); 2] = [
+            let classes: [(PCWSTR, WNDPROC); 3] = [
                 (w!("Shell_SecondaryTrayWnd"), Some(tip_wnd_proc)),
                 (w!("AgentLimitMonitor.DragTest"), Some(wnd_proc)),
+                (w!("TrayNotifyWnd"), Some(tip_wnd_proc)),
             ];
             for (name, procedure) in classes {
                 assert_ne!(
@@ -2414,13 +2579,16 @@ mod tests {
             };
             let taskbar = create(w!("Shell_SecondaryTrayWnd"));
             let hwnd = create(w!("AgentLimitMonitor.DragTest"));
+            let mut widget = create_widget_window().unwrap();
             let config_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("target")
                 .join(format!("alm-drag-test-{}.json", std::process::id()));
             *lock_state() = Some(AppState {
                 hwnd: SendHwnd::from_hwnd(hwnd),
+                widget_hwnd: SendHwnd::from_hwnd(widget),
                 tip_hwnd: SendHwnd::from_hwnd(HWND::default()),
                 taskbar_hwnd: Some(taskbar),
+                taskbar_embedded: false,
                 monitor: None,
                 is_dark: true,
                 config: Config::default(),
@@ -2462,13 +2630,13 @@ mod tests {
                 state.poll_again = false;
             }
             SendMessageW(hwnd, WM_LBUTTONDOWN, WPARAM(1), LPARAM(0));
-            assert_eq!(GetCapture(), hwnd);
+            assert_eq!(GetCapture(), widget);
             SendMessageW(hwnd, WM_LBUTTONUP, WPARAM(0), LPARAM(0));
             assert!(
                 !config_path.exists(),
                 "a stationary click must not write config"
             );
-            assert_ne!(GetCapture(), hwnd);
+            assert_ne!(GetCapture(), widget);
             for _ in 0..2 {
                 SendMessageW(hwnd, WM_LBUTTONDOWN, WPARAM(1), LPARAM(0));
                 assert!(lock_state().as_ref().unwrap().dragging);
@@ -2499,7 +2667,7 @@ mod tests {
                     release.join().unwrap();
                 }
                 assert!(!lock_state().as_ref().unwrap().dragging);
-                assert_ne!(GetCapture(), hwnd);
+                assert_ne!(GetCapture(), widget);
                 let saved: Config =
                     serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
                 assert_eq!(saved.position.offset, offset);
@@ -2511,6 +2679,15 @@ mod tests {
 
             let second_taskbar = create(w!("Shell_SecondaryTrayWnd"));
             MoveWindow(second_taskbar, 100, 400, 1800, 48, true).unwrap();
+            let tray_host = CreateWindowExW(
+                WINDOW_EX_STYLE::default(), w!("Static"), PCWSTR::null(), WS_CHILD,
+                0, 0, 1800, 48, taskbar, HMENU::default(), instance, None,
+            ).unwrap();
+            let tray = CreateWindowExW(
+                WINDOW_EX_STYLE::default(), w!("TrayNotifyWnd"), PCWSTR::null(), WS_CHILD,
+                1600, 0, 200, 48, tray_host, HMENU::default(), instance, None,
+            ).unwrap();
+            assert_eq!(native_interop::find_descendant_window(taskbar, "TrayNotifyWnd"), Some(tray));
             let taskbars = [taskbar, second_taskbar].map(|hwnd| native_interop::TaskbarWindow {
                 hwnd,
                 rect: native_interop::get_window_rect_safe(hwnd).unwrap(),
@@ -2582,6 +2759,8 @@ mod tests {
             assert_eq!(lock_state().as_ref().unwrap().taskbar_hwnd, Some(taskbar));
             set_monitor(hwnd, "screen-2", &monitors, &taskbars);
             assert!(GetParent(hwnd).is_err());
+            assert_eq!(GetParent(widget).unwrap(), second_taskbar);
+            assert!(lock_state().as_ref().unwrap().taskbar_embedded);
             assert_eq!(
                 lock_state().as_ref().unwrap().taskbar_hwnd,
                 Some(second_taskbar)
@@ -2592,9 +2771,28 @@ mod tests {
             assert_eq!(saved.position.taskbar_index, 1);
             let width = lock_state().as_ref().unwrap().widget_width;
             assert_eq!(
-                native_interop::get_window_rect_safe(hwnd).unwrap().left,
+                native_interop::get_window_rect_safe(widget).unwrap().left,
                 1900 - width
             );
+            assert_eq!(native_interop::get_window_rect_safe(widget).unwrap().top, 403);
+
+            SetWindowLongPtrW(widget, GWLP_WNDPROC, observed_widget_proc as *const () as isize);
+            POSITION_UPDATES.store(0, Ordering::Relaxed);
+            for _ in 0..3 {
+                recover_taskbar_attachment(hwnd, &monitors, &taskbars);
+                position_window();
+            }
+            assert_eq!(POSITION_UPDATES.load(Ordering::Relaxed), 0,
+                "unchanged geometry must not submit window-position updates");
+            lock_state().as_mut().unwrap().config.display.compact = true;
+            render_widget();
+            assert_eq!(POSITION_UPDATES.load(Ordering::Relaxed), 0,
+                "resizing must not issue SetWindowPos before submitting new pixels");
+            let compact_rect = native_interop::get_window_rect_safe(widget).unwrap();
+            assert_eq!(compact_rect.bottom - compact_rect.top, sc(COMPACT_HEIGHT));
+            assert_eq!(compact_rect.left, 1900 - (compact_rect.right - compact_rect.left));
+            lock_state().as_mut().unwrap().config.display.compact = false;
+            render_widget();
 
             // Reordering enumeration must not change the selected physical screen.
             recover_taskbar_attachment(
@@ -2625,7 +2823,8 @@ mod tests {
             position_window();
             assert!(lock_state().as_ref().unwrap().taskbar_hwnd.is_none());
             assert!(GetParent(hwnd).is_err());
-            let rect = native_interop::get_window_rect_safe(hwnd).unwrap();
+            assert!(GetParent(widget).is_err());
+            let rect = native_interop::get_window_rect_safe(widget).unwrap();
             assert!(rect.left >= monitors[1].work.left && rect.right <= monitors[1].work.right);
             assert!(rect.top >= monitors[1].work.top && rect.bottom <= monitors[1].work.bottom);
             recover_taskbar_attachment(hwnd, &monitors, &taskbars);
@@ -2634,7 +2833,7 @@ mod tests {
             // capture and offset, and does not jump back when the old screen returns.
             SendMessageW(hwnd, WM_LBUTTONDOWN, WPARAM(1), LPARAM(0));
             reset_position(hwnd, &monitors[..1], &taskbars[..1]);
-            assert_ne!(GetCapture(), hwnd);
+            assert_ne!(GetCapture(), widget);
             assert!(!lock_state().as_ref().unwrap().dragging);
             assert!(lock_state().as_ref().unwrap().widget_visible);
             assert_eq!(lock_state().as_ref().unwrap().tray_offset, 0);
@@ -2646,27 +2845,45 @@ mod tests {
             recover_taskbar_attachment(hwnd, &monitors, &taskbars);
             assert_eq!(lock_state().as_ref().unwrap().taskbar_hwnd, Some(taskbar));
 
-            let _ = ShowWindow(hwnd, SW_HIDE);
+            toggle_widget(hwnd);
             recover_taskbar_attachment(hwnd, &monitors, &taskbars);
             position_window();
-            assert!(!IsWindowVisible(hwnd).as_bool());
+            assert!(!IsWindowVisible(widget).as_bool());
 
             // Losing Explorer's taskbar must not destroy our window.
             set_monitor(hwnd, "screen-2", &monitors, &taskbars);
             DestroyWindow(second_taskbar).unwrap();
             assert!(IsWindow(hwnd).as_bool());
+            assert!(!IsWindow(widget).as_bool());
             recover_taskbar_attachment(hwnd, &monitors[..1], &taskbars[..1]);
+            widget = lock_state().as_ref().unwrap().widget_hwnd.to_hwnd();
+            assert!(IsWindow(widget).as_bool());
+            assert_eq!(GetParent(widget).unwrap(), taskbar);
             assert_eq!(lock_state().as_ref().unwrap().taskbar_hwnd, Some(taskbar));
+
+            // Rebuilding only the surface preserves hidden state and an in-flight poll.
+            toggle_widget(hwnd);
+            lock_state().as_mut().unwrap().polling = true;
+            DestroyWindow(taskbar).unwrap();
+            assert!(IsWindow(hwnd).as_bool());
+            recover_taskbar_attachment(hwnd, &monitors[..1], &[]);
+            widget = lock_state().as_ref().unwrap().widget_hwnd.to_hwnd();
+            assert!(IsWindow(widget).as_bool());
+            assert!(!IsWindowVisible(widget).as_bool());
+            assert!(lock_state().as_ref().unwrap().polling);
+            lock_state().as_mut().unwrap().polling = false;
 
             lock_state().as_mut().unwrap().config.display.dock = "floating".to_string();
             reset_position(hwnd, &monitors[..1], &taskbars[..1]);
             assert!(lock_state().as_ref().unwrap().taskbar_hwnd.is_none());
             assert!(GetParent(hwnd).is_err());
+            assert!(GetParent(widget).is_err());
             assert_eq!(
                 lock_state().as_ref().unwrap().config.display.dock,
                 "floating"
             );
             *lock_state() = None;
+            let _ = DestroyWindow(widget);
             let _ = DestroyWindow(hwnd);
             let _ = DestroyWindow(taskbar);
             let _ = std::fs::remove_file(config_path);
