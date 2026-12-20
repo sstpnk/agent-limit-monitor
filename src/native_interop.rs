@@ -1,3 +1,4 @@
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
 use windows::Win32::UI::Shell::{SHAppBarMessage, ABM_GETTASKBARPOS, APPBARDATA};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -26,24 +27,25 @@ pub struct TaskbarWindow {
 }
 
 pub fn find_taskbars() -> Vec<TaskbarWindow> {
-    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let taskbars = &mut *(lparam.0 as *mut Vec<TaskbarWindow>);
-        let mut class_name = [0u16; 64];
-        let len = unsafe { GetClassNameW(hwnd, &mut class_name) };
-        if len > 0 {
-            let class_name = String::from_utf16_lossy(&class_name[..len as usize]);
-            if class_name == "Shell_TrayWnd" || class_name == "Shell_SecondaryTrayWnd" {
-                if let Some(rect) = get_taskbar_rect(hwnd).or_else(|| get_window_rect_safe(hwnd)) {
-                    taskbars.push(TaskbarWindow { hwnd, rect });
-                }
+    let mut taskbars = Vec::new();
+    // Explorer's taskbar leaves EnumWindows while Start is open on Windows 11.
+    // Search the desktop's children directly, including secondary taskbars.
+    for class_name in ["Shell_TrayWnd", "Shell_SecondaryTrayWnd"] {
+        let class_name = wide_str(class_name);
+        let mut after = HWND::default();
+        while let Ok(hwnd) = unsafe {
+            FindWindowExW(
+                HWND::default(),
+                after,
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR::null(),
+            )
+        } {
+            after = hwnd;
+            if let Some(rect) = get_taskbar_rect(hwnd).or_else(|| get_window_rect_safe(hwnd)) {
+                taskbars.push(TaskbarWindow { hwnd, rect });
             }
         }
-        BOOL(1)
-    }
-
-    let mut taskbars: Vec<TaskbarWindow> = Vec::new();
-    unsafe {
-        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut taskbars as *mut _ as isize));
     }
     taskbars
 }
@@ -131,6 +133,20 @@ pub fn detach_from_taskbar(hwnd: HWND) {
 /// Convert a Rust string to a null-terminated wide string
 pub fn wide_str(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires an interactive Explorer desktop; also run with Start open"]
+    fn primary_taskbar_is_found_with_start_open() {
+        let class_name = wide_str("Shell_TrayWnd");
+        let primary = unsafe { FindWindowW(PCWSTR(class_name.as_ptr()), PCWSTR::null()) }
+            .expect("Explorer must be running");
+        assert!(find_taskbars().iter().any(|taskbar| taskbar.hwnd == primary));
+    }
 }
 
 /// COLORREF wrapper (RGB packed into u32)

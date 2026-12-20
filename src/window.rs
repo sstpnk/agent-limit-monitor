@@ -2515,6 +2515,12 @@ mod tests {
                 hwnd,
                 rect: native_interop::get_window_rect_safe(hwnd).unwrap(),
             });
+            let discovered = native_interop::find_taskbars();
+            for expected in taskbars {
+                assert!(discovered.iter().any(|found| {
+                    found.hwnd == expected.hwnd && found.rect == expected.rect
+                }));
+            }
             let monitors = [
                 Monitor {
                     id: "screen-1".into(),
