@@ -609,6 +609,8 @@ fn recover_taskbar_attachment(
         if unchanged
             && state.taskbar_hwnd == taskbar.map(|taskbar| taskbar.hwnd)
             && unsafe { GetParent(widget).ok() } == state.taskbar_hwnd.filter(|_| state.taskbar_embedded)
+            && (!state.taskbar_embedded
+                || unsafe { GetWindowLongW(widget, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 == 0 })
         {
             return;
         }
@@ -2828,6 +2830,22 @@ mod tests {
             assert!(rect.left >= monitors[1].work.left && rect.right <= monitors[1].work.right);
             assert!(rect.top >= monitors[1].work.top && rect.bottom <= monitors[1].work.bottom);
             recover_taskbar_attachment(hwnd, &monitors, &taskbars);
+            assert_eq!(GetWindowLongW(widget, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0, 0,
+                "returning from floating mode must clear the top-level topmost flag");
+
+            // Reproduce a child left by the old floating-to-taskbar transition.
+            native_interop::detach_from_taskbar(widget);
+            SetWindowPos(widget, HWND_TOPMOST, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE).unwrap();
+            let style = GetWindowLongW(widget, GWL_STYLE) as u32;
+            SetWindowLongW(widget, GWL_STYLE,
+                ((style & !WS_POPUP.0) | WS_CHILD.0) as i32);
+            let _ = SetParent(widget, second_taskbar);
+            assert_ne!(GetWindowLongW(widget, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0, 0);
+            recover_taskbar_attachment(hwnd, &monitors, &taskbars);
+            assert_eq!(GetParent(widget).unwrap(), second_taskbar);
+            assert_eq!(GetWindowLongW(widget, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0, 0,
+                "an existing child with stale topmost state must also be repaired");
 
             // Reset during disconnection commits the available screen, clears drag
             // capture and offset, and does not jump back when the old screen returns.

@@ -126,8 +126,22 @@ pub fn detach_from_taskbar(hwnd: HWND) {
 
 pub fn attach_to_taskbar(hwnd: HWND, taskbar: HWND) -> bool {
     unsafe {
-        if GetParent(hwnd).ok() == Some(taskbar) {
+        let topmost = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
+        if GetParent(hwnd).ok() == Some(taskbar) && !topmost {
             return true;
+        }
+        // A floating widget may already be topmost when Explorer appears.
+        // Clear this top-level property before turning it into a child window.
+        if topmost {
+            if GetParent(hwnd).is_ok() {
+                detach_from_taskbar(hwnd);
+            }
+            if SetWindowPos(
+                hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            ).is_err() {
+                return false;
+            }
         }
         let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
         let _ = SetWindowLongW(
